@@ -1,6 +1,6 @@
 #!/bin/bash
-# Хук Claude Code / Codex для LidAwake: «агент сейчас работает». Ставит сам LidAwake (AgentSetup в main.swift)
-# из своего бандла в ~/.local/bin/lidawake-agent-hook и прописывает в настройки агентов. Аргумент — что случилось:
+# Хук Claude Code / Codex для Agent Panel: «агент сейчас работает». Ставит сам Agent Panel (AgentSetup в main.swift)
+# из своего бандла в ~/.local/bin/agent-panel-agent-hook и прописывает в настройки агентов. Аргумент — что случилось:
 #   busy           — UserPromptSubmit: ход начался. Claude Code шлёт его и когда фоновый субагент вернулся с отчётом.
 #   idle           — Stop / StopFailure / Interrupt / SessionEnd: ход кончился. Stop у Claude Code несёт
 #                    background_tasks: если там что-то есть, сессия ждёт фоновую работу — маркер хода остаётся.
@@ -9,16 +9,16 @@
 # Молчит в stdout: вывод UserPromptSubmit попадает в контекст модели.
 #
 # КОНТРАКТ МАРКЕРА — его читает AgentActivity в main.swift, менять оба места вместе.
-#   каталог  ~/.local/state/lidawake/busy/
+#   каталог  ~/.local/state/agent-panel/busy/
 #   файл     <session_id>             — идёт ход основного агента
 #            <session_id>.<agent_id>  — работает субагент этой сессии
 #   строки   pid=<pid процесса claude|codex>
 #            agent=claude|codex
 #            transcript=<файл, чья свежесть — признак жизни>
-#   Сессия занята, пока есть хоть один её файл. Файл не в счёт, если pid мёртв (LidAwake его удалит)
+#   Сессия занята, пока есть хоть один её файл. Файл не в счёт, если pid мёртв (Agent Panel его удалит)
 #   или ни он, ни transcript не менялись 30 мин (Ctrl+C, упавший субагент не шлют «стоп»).
 
-DIR="$HOME/.local/state/lidawake/busy"
+DIR="$HOME/.local/state/agent-panel/busy"
 input=$(cat)
 # plutil, не jq: он есть в любой macOS. Для массива `raw` печатает число элементов.
 field() { plutil -extract "$1" raw -o - - <<<"$input" 2>/dev/null; }

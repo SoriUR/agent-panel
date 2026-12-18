@@ -1,22 +1,22 @@
-# LidAwake
+# Agent Panel
 
-Иконка в меню-баре: включает/выключает «ноут не засыпает при закрытой крышке» (`pmset -a disablesleep`).
+Иконка в меню-баре (раньше называлась LidAwake): «ноут не засыпает при закрытой крышке» (`pmset -a disablesleep`), лимиты Claude/Codex и «выключить Mac, когда агенты закончат».
 
 - Клик по иконке — меню: тумблеры, лимиты, автозапуск, выход.
 - Лимиты — Claude и ChatGPT/Codex в % по окнам (5ч / неделя), обновляются при открытии меню. Какие показывать — галочки в «Список провайдеров ▸»; новый провайдер = запись в `UsageLimits.providers`. Берутся недокументированные эндпоинты (`api.anthropic.com/api/oauth/usage`, `chatgpt.com/backend-api/wham/usage`) с токенами из логинов CLI (Keychain `Claude Code-credentials`, `~/.codex/auth.json`). Токены не обновляем сами — «токен протух» лечится запуском `claude` / `codex`.
 - Ноут без бейджа-солнца — засыпает как обычно. Ноут с солнцем — НЕ засыпает (в рюкзаке греется, батарея садится).
 - В меню второй пункт «Не засыпать от бездействия» — как `caffeinate -i`: IOPM-ассерт `PreventUserIdleSystemSleep`, без sudo; экран гаснет по своему таймеру, система не спит. Бейдж — чашка слева; у режима «выключить после агентов» — значок питания в центре экрана ноутбука. Не сохраняется между запусками, снимается при выходе.
-- Пункт «Выключить Mac, когда агенты закончат работу» — разовый, после перезапуска LidAwake всегда снят. Срабатывает только после перехода «работают → закончили», увиденного при включённой галочке. По шагам (автомат `AgentShutdown` в коде, длительности — рядом с ним):
+- Пункт «Выключить Mac, когда агенты закончат работу» — разовый, после перезапуска Agent Panel всегда снят. Срабатывает только после перехода «работают → закончили», увиденного при включённой галочке. По шагам (автомат `AgentShutdown` в коде, длительности — рядом с ним):
   1. Ждём, пока какой-нибудь агент начнёт работу.
-  2. Агенты работают — LidAwake держит `disablesleep 1` (с закрытой крышкой не уснёт раньше времени).
+  2. Агенты работают — Agent Panel держит `disablesleep 1` (с закрытой крышкой не уснёт раньше времени).
   3. Все затихли → 60 с тихой паузы без окна (в меню «агенты затихли…»). Сон всё ещё держится.
   4. Пауза прошла, никто не начал → окно с отсчётом 60 с и «Отмена».
   5. Мягкое выключение (`loginwindow` «aevtshut», приложение может отказать) → через минуту, если Mac ещё жив, `sudo shutdown -h now` (несохранённое пропадёт). Всё это время сон держится, `sleepnow` не зовётся.
   - Новый ход агента на шагах 3–4 возвращает на шаг 2. Снять галочку или «Отмена» — режим выключен, сон отпущен (крышка закрыта — Mac засыпает).
   - Агент занят, пока идёт его ход ИЛИ жив хоть один его субагент (Claude Code и Codex шлют SubagentStart/SubagentStop). Если основной агент Claude Code закончил ход, а в фоне что-то осталось (Stop приходит с непустым `background_tasks`: фоновые субагенты, фоновые команды, мониторы), ход считается продолжающимся. Фоновый субагент, вернувшийся с отчётом, будит основного агента новым ходом (UserPromptSubmit).
-  - Всё настраивается само при включении галочки (идемпотентно, `AgentSetup` в коде): права root — окно пароля; хук `agent-hook.sh` из бандла → `~/.local/bin/lidawake-agent-hook` (`busy` на UserPromptSubmit; `idle` на Stop/StopFailure/Interrupt/SessionEnd; `subagent-start`/`subagent-stop` на SubagentStart/SubagentStop); записи в `~/.claude/settings.json` и `~/.codex/hooks.json`, перед правкой — `*.lidawake-backup`. Добавляет только недостающие свои записи, старые не трогает.
-  - Доверие Codex к своим (только своим) хукам LidAwake пишет сам: `[hooks.state."<realpath hooks.json>:<event>:<group>:<handler>"] trusted_hash` в `~/.codex/config.toml`. Хеш = sha256 компактного JSON с сортированными ключами `{"event_name":…,"hooks":[{"async":false,"command":…,"timeout":600 (session_end, interrupt: 1),"type":"command"}]}` — codex-rs `hook_hash`, проверено на 0.160 против хешей самого Codex для user_prompt_submit/stop/session_end; для subagent_start/subagent_stop/interrupt — по тому же алгоритму, не сверено. Не совпадёт — Codex просто спросит «Trust all».
-  - Маркеры — `~/.local/state/lidawake/busy/<session_id>` (ход) и `<session_id>.<agent_id>` (субагент). Контракт — комментарий в начале `agent-hook.sh`. Хук парсит JSON через `plutil`, jq не нужен.
+  - Всё настраивается само при включении галочки (идемпотентно, `AgentSetup` в коде): права root — окно пароля; хук `agent-hook.sh` из бандла → `~/.local/bin/agent-panel-agent-hook` (`busy` на UserPromptSubmit; `idle` на Stop/StopFailure/Interrupt/SessionEnd; `subagent-start`/`subagent-stop` на SubagentStart/SubagentStop); записи в `~/.claude/settings.json` и `~/.codex/hooks.json`, перед правкой — `*.agent-panel-backup`. Добавляет только недостающие свои записи; записи времён LidAwake (`lidawake-agent-hook`) переписывает на новый путь на том же месте, старый хук и `~/.local/state/lidawake` удаляет.
+  - Доверие Codex к своим (только своим) хукам Agent Panel пишет сам: `[hooks.state."<realpath hooks.json>:<event>:<group>:<handler>"] trusted_hash` в `~/.codex/config.toml`. Хеш = sha256 компактного JSON с сортированными ключами `{"event_name":…,"hooks":[{"async":false,"command":…,"timeout":600 (session_end, interrupt: 1),"type":"command"}]}` — codex-rs `hook_hash`, проверено на 0.160 против хешей самого Codex для user_prompt_submit/stop/session_end; для subagent_start/subagent_stop/interrupt — по тому же алгоритму, не сверено. Не совпадёт — Codex просто спросит «Trust all».
+  - Маркеры — `~/.local/state/agent-panel/busy/<session_id>` (ход) и `<session_id>.<agent_id>` (субагент). Контракт — комментарий в начале `agent-hook.sh`. Хук парсит JSON через `plutil`, jq не нужен.
   - Маркер не считается, если процесс агента умер или ни маркер, ни транскрипт не менялись 30 мин (у субагента Claude — его собственный транскрипт `<сессия>/subagents/agent-<id>.jsonl`).
   - Не видны: десктоп-чат; `/loop` и другие крон-задачи сессии между тиками; фоновая команда/монитор Claude дольше 30 мин без записей в транскрипт сессии (маркер протухнет); у Codex — фоновые задачи после конца хода (в его Stop нет `background_tasks`). Фоновый сервер или вечный монитор держит сессию занятой до 30 мин после конца хода — выключение просто отложится.
 - Ошибки фоновых действий (нет прав, `pmset`/`shutdown` упал) — строкой в меню, без модальных окон; «Нет прав root — нажми» открывает окно «Разрешить…».
@@ -24,21 +24,21 @@
 ## Установка
 
 ```sh
-./build.sh install                                   # собрать и положить в ~/Applications, запустить
+./build.sh install    # собрать, положить в ~/Applications/AgentPanel.app (старый LidAwake.app убрать), запустить
 ```
 
-Права root (`pmset disablesleep`, `shutdown -h now`) LidAwake просит сам: при первом включении режима, которому они нужны, — окно «Разрешить…» → стандартный пароль macOS → правило `/etc/sudoers.d/lidawake` под текущего пользователя (текст — `Root.rule`, строится из `RootCommand.all`, проверяется `visudo -cf` до установки). Добавил команду в `RootCommand` — правило сменится само, первое же действие без прав попросит переустановить.
+Права root (`pmset disablesleep`, `shutdown -h now`) Agent Panel просит сам: при первом включении режима, которому они нужны, — окно «Разрешить…» → стандартный пароль macOS → правило `/etc/sudoers.d/agent-panel` под текущего пользователя (текст — `Root.rule`, строится из `RootCommand.all`, проверяется `visudo -cf` до установки). Добавил команду в `RootCommand` — правило сменится само, первое же действие без прав попросит переустановить. Оставшийся от LidAwake `/etc/sudoers.d/lidawake` считается «прав нет»: тот же запрос пароля ставит новое правило и удаляет старое.
 
 ## Проверка
 
 ```sh
 pmset -g | grep SleepDisabled   # 1 = не засыпает, 0 = засыпает
-pmset -g assertions | grep LidAwake   # есть строка = «не засыпать от бездействия» включён
-ls ~/.local/state/lidawake/busy       # маркеры: <сессия> — идёт ход, <сессия>.<agent_id> — работает субагент
+pmset -g assertions | grep "Agent Panel"   # есть строка = «не засыпать от бездействия» включён
+ls ~/.local/state/agent-panel/busy       # маркеры: <сессия> — идёт ход, <сессия>.<agent_id> — работает субагент
 ```
 
 ## Удаление
 
 ```sh
-pkill -x LidAwake; rm -rf ~/Applications/LidAwake.app; sudo rm /etc/sudoers.d/lidawake; sudo pmset -a disablesleep 0
+pkill -x AgentPanel; rm -rf ~/Applications/AgentPanel.app; sudo rm /etc/sudoers.d/agent-panel; sudo pmset -a disablesleep 0
 ```

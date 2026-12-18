@@ -72,7 +72,7 @@ enum IdleSleepAssertion {
             let status = IOPMAssertionCreateWithName(
                 kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                "LidAwake: не засыпать" as CFString,
+                "Agent Panel: не засыпать" as CFString,
                 &newID
             )
             guard status == kIOReturnSuccess else { return false }
@@ -366,11 +366,11 @@ final class LimitRowView: NSView {
 
 // MARK: - Agent activity
 
-/// Busy agent sessions, from markers written by `lidawake-agent-hook` (Claude Code / Codex hooks).
+/// Busy agent sessions, from markers written by `agent-panel-agent-hook` (Claude Code / Codex hooks).
 /// The marker contract (names, fields, what counts as alive) is the comment at the top of agent-hook.sh.
 enum AgentActivity {
     static let markersDir = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".local/state/lidawake/busy")
+        .appendingPathComponent(".local/state/agent-panel/busy")
     /// Ctrl+C doesn't fire Stop, so a marker whose transcript went quiet this long counts as finished.
     /// Generous: a false "finished" here powers the Mac off mid-work.
     static let staleAfter: TimeInterval = 30 * 60
@@ -558,10 +558,15 @@ enum Shutdown {
 // MARK: - Agent hooks setup
 
 /// Installs the hook script from the app bundle and wires it into Claude Code and Codex. Idempotent: run on every arm.
-/// Only adds its own entries (backup first); entries from older versions stay valid, the arguments never change meaning.
+/// Only touches its own entries (backup first); entries from older versions stay valid, the arguments never change meaning.
+/// Entries of the hook's LidAwake-era path are rewritten in place to the new path, so no group shifts and Codex trust
+/// keys of other hooks stay where they are.
 enum AgentSetup {
     private static let home = FileManager.default.homeDirectoryForCurrentUser
-    static let hookPath = home.appendingPathComponent(".local/bin/lidawake-agent-hook").path
+    static let hookPath = home.appendingPathComponent(".local/bin/agent-panel-agent-hook").path
+    /// Before the rename to Agent Panel (2026-12): its hook, markers and settings entries get migrated here.
+    private static let legacyHookPath = home.appendingPathComponent(".local/bin/lidawake-agent-hook").path
+    private static let legacyStateDir = home.appendingPathComponent(".local/state/lidawake").path
 
     /// Event → hook argument; agent-hook.sh says what each argument does. Both agents document these events
     /// (code.claude.com/docs/en/hooks, learn.chatgpt.com/docs/hooks); Interrupt needs Claude Code 2.1.335+.
@@ -583,6 +588,9 @@ enum AgentSetup {
             _ = try merge(into: hooksFile, events: commonEvents)
             _ = try trustCodexHooks(hooksFile, config: codexDir.appendingPathComponent("config.toml"))
         }
+        // Settings no longer point at them; agent sessions started before this still do, until restarted.
+        try? FileManager.default.removeItem(atPath: legacyHookPath)
+        try? FileManager.default.removeItem(atPath: legacyStateDir)
     }
 
     // MARK: Codex hook trust
@@ -657,7 +665,7 @@ enum AgentSetup {
     /// Copies the bundled script when it differs, so app updates ship hook fixes too.
     private static func installHook() throws -> Bool {
         guard let source = Bundle.main.url(forResource: "agent-hook", withExtension: "sh") else {
-            throw NSError(domain: "LidAwake", code: 1, userInfo: [NSLocalizedDescriptionKey: "в приложении нет agent-hook.sh"])
+            throw NSError(domain: "AgentPanel", code: 1, userInfo: [NSLocalizedDescriptionKey: "в приложении нет agent-hook.sh"])
         }
         let data = try Data(contentsOf: source)
         if FileManager.default.contents(atPath: hookPath) == data { return false }
@@ -668,18 +676,25 @@ enum AgentSetup {
         return true
     }
 
-    /// Adds `{"hooks":[{"type":"command","command":"<hook> <arg>"}]}` to each event that lacks it; keeps everything else.
+    /// Rewrites legacy-path entries to `hookPath`, then adds `{"hooks":[{"type":"command","command":"<hook> <arg>"}]}`
+    /// to each event that lacks it; keeps everything else.
     /// Note: JSONSerialization does not keep key order, so a rewritten file comes out sorted.
     private static func merge(into url: URL, events: [String: String]) throws -> Bool {
         var root: [String: Any] = [:]
         if let data = FileManager.default.contents(atPath: url.path), !data.isEmpty {
             guard let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw NSError(domain: "LidAwake", code: 2, userInfo: [NSLocalizedDescriptionKey: "\(url.path): не JSON-объект"])
+                throw NSError(domain: "AgentPanel", code: 2, userInfo: [NSLocalizedDescriptionKey: "\(url.path): не JSON-объект"])
             }
             root = parsed
         }
         var hooks = root["hooks"] as? [String: Any] ?? [:]
         var changed = false
+        for event in hooks.keys.sorted() {
+            guard let groups = hooks[event] as? [[String: Any]],
+                  let migrated = migrateLegacy(groups) else { continue }
+            hooks[event] = migrated.isEmpty ? nil : migrated
+            changed = true
+        }
         for (event, arg) in events.sorted(by: { $0.key < $1.key }) {
             let command = "\(hookPath) \(arg)"
             var groups = hooks[event] as? [[String: Any]] ?? []
@@ -694,7 +709,7 @@ enum AgentSetup {
         guard changed else { return false }
         root["hooks"] = hooks
         if FileManager.default.fileExists(atPath: url.path) {
-            let backup = url.appendingPathExtension("lidawake-backup")
+            let backup = url.appendingPathExtension("agent-panel-backup")
             try? FileManager.default.removeItem(at: backup)
             try FileManager.default.copyItem(at: url, to: backup)
         }
@@ -703,11 +718,38 @@ enum AgentSetup {
         try data.write(to: url, options: .atomic)
         return true
     }
+
+    /// One event's groups with LidAwake-era handlers moved to `hookPath` in place (same group, same position);
+    /// a handler whose new command the event already has is dropped instead. nil = no legacy handlers.
+    private static func migrateLegacy(_ groups: [[String: Any]]) -> [[String: Any]]? {
+        let prefix = legacyHookPath + " "
+        var seen = Set(groups.flatMap { ($0["hooks"] as? [[String: Any]] ?? []).compactMap { $0["command"] as? String } })
+        var found = false
+        var result: [[String: Any]] = []
+        for var group in groups {
+            guard let handlers = group["hooks"] as? [[String: Any]] else { result.append(group); continue }
+            var kept: [[String: Any]] = []
+            for var handler in handlers {
+                guard let command = handler["command"] as? String, command.hasPrefix(prefix) else { kept.append(handler); continue }
+                found = true
+                let renamed = hookPath + " " + command.dropFirst(prefix.count)
+                guard !seen.contains(renamed) else { continue }
+                seen.insert(renamed)
+                handler["command"] = renamed
+                kept.append(handler)
+            }
+            // A group left empty held only dropped duplicates.
+            if kept.isEmpty && !handlers.isEmpty { continue }
+            group["hooks"] = kept
+            result.append(group)
+        }
+        return found ? result : nil
+    }
 }
 
 // MARK: - Root
 
-/// Everything LidAwake runs as root. The sudoers rule is built from this list, so it always matches what we run.
+/// Everything Agent Panel runs as root. The sudoers rule is built from this list, so it always matches what we run.
 enum RootCommand: Equatable {
     case disableSleep(Bool)
     /// Kills whatever blocked the graceful shutdown.
@@ -731,7 +773,9 @@ enum Root {
         case failed(String)
     }
 
-    private static let target = "/etc/sudoers.d/lidawake"
+    private static let target = "/etc/sudoers.d/agent-panel"
+    /// LidAwake's rule: same text, removed by the next `install`.
+    private static let legacyTarget = "/etc/sudoers.d/lidawake"
 
     static var rule: String {
         "\(NSUserName()) ALL=(root) NOPASSWD: " + RootCommand.all.map { $0.argv.joined(separator: " ") }.joined(separator: ", ") + "\n"
@@ -745,7 +789,9 @@ enum Root {
     }
 
     /// Every command has a NOPASSWD rule. `sudo -l <cmd>` also says yes for `(ALL) ALL`, so read the rules themselves.
+    /// LidAwake's leftover rule counts as missing, so one password prompt moves it to `target`.
     static func check() -> Result<Void, Failure> {
+        if FileManager.default.fileExists(atPath: legacyTarget) { return .failure(.notPermitted) }
         guard let rules = Shell.run("/usr/bin/sudo", ["-n", "-l"]).stdout else { return .failure(.notPermitted) }
         let lines = rules.split(separator: "\n").filter { $0.contains("NOPASSWD") }
         let granted = RootCommand.all.allSatisfy { command in lines.contains { $0.contains(command.argv.joined(separator: " ")) } }
@@ -759,14 +805,14 @@ enum Root {
 
     /// Asks for the admin password; visudo validates the file before it goes in, a broken sudoers locks out sudo.
     static func install() -> Result<Void, InstallError> {
-        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("lidawake.sudoers")
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("agent-panel.sudoers")
         do {
             try rule.write(to: temp, atomically: true, encoding: .utf8)
         } catch {
             return .failure(.failed(error.localizedDescription))
         }
-        let shell = "/usr/sbin/visudo -cf '\(temp.path)' && /usr/bin/install -m 440 -o root -g wheel '\(temp.path)' \(target)"
-        let source = "do shell script \"\(shell)\" with prompt \"LidAwake нужно разрешение один раз, чтобы управлять сном и выключением.\" with administrator privileges"
+        let shell = "/usr/sbin/visudo -cf '\(temp.path)' && /usr/bin/install -m 440 -o root -g wheel '\(temp.path)' \(target) && /bin/rm -f \(legacyTarget)"
+        let source = "do shell script \"\(shell)\" with prompt \"Agent Panel нужно разрешение один раз, чтобы управлять сном и выключением.\" with administrator privileges"
         var error: NSDictionary?
         NSAppleScript(source: source)?.executeAndReturnError(&error)
         try? FileManager.default.removeItem(at: temp)
@@ -877,6 +923,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.migrateLidAwakeDefaults()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item
         // Before 2026-12 one flag said «held for agents».
@@ -895,6 +942,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self, selector: #selector(tick), name: NSWorkspace.didWakeNotification, object: nil
         )
         registerLoginItemOnFirstLaunch()
+    }
+
+    /// Before the rename (2026-12) the app was LidAwake: take its settings once, while ours are still empty.
+    /// Everything but the autostart flag: the new bundle registers its own login item on first launch.
+    private static func migrateLidAwakeDefaults() {
+        let defaults = UserDefaults.standard
+        guard let id = Bundle.main.bundleIdentifier, defaults.persistentDomain(forName: id)?.isEmpty ?? true,
+              var old = defaults.persistentDomain(forName: "com.usorok.lidawake"), !old.isEmpty else { return }
+        old["didAttemptLoginItemRegistration"] = nil
+        defaults.setPersistentDomain(old, forName: id)
     }
 
     private func buildMenu() {
@@ -1194,7 +1251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Opens Terminal with the CLI's own login: a .command file needs no Automation permission, unlike AppleScript.
     @objc private func openLogin(_ sender: NSMenuItem) {
         guard let command = sender.representedObject as? String else { return }
-        let script = FileManager.default.temporaryDirectory.appendingPathComponent("lidawake-login.command")
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent("agent-panel.login.command")
         do {
             try "#!/bin/zsh -l\n\(command)\n".write(to: script, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
@@ -1242,7 +1299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let alert = NSAlert()
             alert.messageText = "Нужно разрешение один раз"
             alert.informativeText = """
-            Чтобы не засыпать с закрытой крышкой и выключать Mac, LidAwake нужны права администратора. \
+            Чтобы не засыпать с закрытой крышкой и выключать Mac, Agent Panel нужны права администратора. \
             macOS попросит пароль от этого Mac — больше спрашивать не будет.
             """
             alert.addButton(withTitle: "Разрешить…")
