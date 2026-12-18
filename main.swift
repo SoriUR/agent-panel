@@ -913,7 +913,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private var shutdown: AgentShutdown.State = .off
     /// Shown exactly while `shutdown` is `.countdown`.
-    private var countdownWindow: (timer: Timer, alert: NSAlert)?
+    private var countdownWindow: (timer: Timer, panel: NSPanel, label: NSTextField)?
     private var busyAgents: [AgentActivity.Session] = []
 
     private static let addedProvidersKey = "limitProviders"
@@ -1141,25 +1141,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func syncCountdownWindow() {
         guard case .countdown(let deadline) = shutdown else {
             countdownWindow?.timer.invalidate()
-            countdownWindow?.alert.window.orderOut(nil)
+            countdownWindow?.panel.orderOut(nil)
             countdownWindow = nil
             return
         }
         if countdownWindow == nil {
-            let alert = NSAlert()
-            alert.messageText = "Агенты закончили — выключаю Mac"
-            alert.addButton(withTitle: "Отмена")
-            alert.buttons[0].target = self
-            alert.buttons[0].action = #selector(cancelShutdownClicked)
+            let (panel, label) = makeCountdownPanel()
             let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.countdownTick() }
             RunLoop.main.add(timer, forMode: .common)
-            countdownWindow = (timer, alert)
+            countdownWindow = (timer, panel, label)
             NSApp.activate(ignoringOtherApps: true)
-            alert.window.level = .floating
-            alert.window.center()
-            alert.window.makeKeyAndOrderFront(nil)
+            panel.center()
+            panel.makeKeyAndOrderFront(nil)
         }
-        countdownWindow?.alert.informativeText = "Выключение через \(Self.secondsLeft(deadline)) с. Новый ход агента тоже отменит."
+        countdownWindow?.label.stringValue = "Выключение через \(Self.secondsLeft(deadline)) с. Новый ход агента тоже отменит."
+    }
+
+    /// Own small panel, not NSAlert: a non-modal NSAlert is never laid out and shows stray buttons and a cut text.
+    private func makeCountdownPanel() -> (NSPanel, NSTextField) {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 10),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        panel.title = "Agent Panel"
+        panel.level = .floating
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+
+        let title = NSTextField(labelWithString: "Агенты закончили — выключаю Mac")
+        title.font = .boldSystemFont(ofSize: NSFont.systemFontSize + 1)
+        let label = NSTextField(wrappingLabelWithString: "")
+        label.preferredMaxLayoutWidth = 340
+        let cancel = NSButton(title: "Отмена", target: self, action: #selector(cancelShutdownClicked))
+        cancel.keyEquivalent = "\r"
+        cancel.bezelColor = .systemRed
+
+        let stack = NSStackView(views: [title, label, cancel])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 18, right: 20)
+        stack.setCustomSpacing(16, after: label)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        panel.contentView = NSView()
+        panel.contentView!.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: panel.contentView!.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: panel.contentView!.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: panel.contentView!.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: panel.contentView!.bottomAnchor),
+            stack.widthAnchor.constraint(equalToConstant: 380),
+            label.widthAnchor.constraint(equalToConstant: 340),
+            cancel.widthAnchor.constraint(equalToConstant: 340),
+        ])
+        label.stringValue = "Выключение через 60 с. Новый ход агента тоже отменит."
+        panel.layoutIfNeeded()
+        return (panel, label)
     }
 
     /// Every second while the window shows; at the deadline a full refresh lets `AgentShutdown` move on.
