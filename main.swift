@@ -366,30 +366,104 @@ final class LimitRowView: NSView {
 
 // MARK: - Agent activity
 
-/// Busy agent sessions, from markers written by `agent-panel-agent-hook` (Claude Code / Codex hooks).
-/// The marker contract (names, fields, what counts as alive) is the comment at the top of agent-hook.sh.
+/// Agent sessions that are working or waiting for the user, from markers written by `agent-panel-agent-hook`
+/// (Claude Code / Codex hooks). The marker contract (names, fields, what counts as alive) is the comment at the top
+/// of agent-hook.sh. Reading the folders is `snapshot`; everything after that (`sessions`, `Snapshot`) is pure.
 enum AgentActivity {
-    static let markersDir = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".local/state/agent-panel/busy")
+    static let stateDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/state/agent-panel")
     /// Ctrl+C doesn't fire Stop, so a marker whose transcript went quiet this long counts as finished.
     /// Generous: a false "finished" here powers the Mac off mid-work.
     static let staleAfter: TimeInterval = 30 * 60
+    /// A permission dialog may sit for hours while nobody is at the Mac; the transcript is quiet the whole time.
+    /// Long enough for that, short enough that a missed «answered» doesn't keep the dot yellow forever.
+    static let waitingStaleAfter: TimeInterval = 2 * 3600
+    static let folders = ["busy", "waiting"]
+    /// The hook's «cleared at» notes (they keep a slow, older hook from re-adding a marker); only needed for seconds.
+    static let goneDir = "gone"
+    static let goneKeepFor: TimeInterval = 3600
 
-    struct Session {
+    struct Session: Equatable {
         let id: String
         let agent: String
         /// Live subagents of this session (markers `<session>.<agent_id>`).
         var subagents = 0
     }
 
-    /// A session is busy while its turn marker or any of its subagent markers is alive. Removes markers of dead processes.
-    static func busySessions(in dir: URL = markersDir, now: Date) -> [Session] {
+    /// One marker file as read from disk; `alive` = its agent process still runs.
+    struct Marker {
+        let name: String
+        let agent: String
+        let alive: Bool
+        /// Newest of the marker's and its transcript's modification dates.
+        let lastSign: Date
+    }
+
+    /// What the icon dot shows. Waiting outranks working: it is the one that needs the user.
+    enum Dot: Hashable {
+        case none
+        /// At least one agent (or subagent) is in a turn.
+        case working
+        /// At least one agent waits for the user: a permission dialog or an MCP elicitation.
+        case waiting
+    }
+
+    struct Snapshot: Equatable {
+        var busy: [Session] = []
+        var waiting: [Session] = []
+
+        /// Waiting counts as busy: the agent hasn't finished, a shutdown must not start.
+        var isBusy: Bool { !busy.isEmpty || !waiting.isEmpty }
+
+        var dot: Dot { !waiting.isEmpty ? .waiting : !busy.isEmpty ? .working : .none }
+
+        /// "Claude 2 (субагентов 3), Codex 1 · ждут: Claude 1"
+        var summary: String {
+            let parts = [AgentActivity.summary(busy), waiting.isEmpty ? "" : "ждут: " + AgentActivity.summary(waiting)]
+            return parts.filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+    }
+
+    static func snapshot(in dir: URL = stateDir, now: Date) -> Snapshot {
+        sweepGone(dir.appendingPathComponent(goneDir), now: now)
+        return Snapshot(
+            busy: sessions(readMarkers(dir.appendingPathComponent(folders[0])), staleAfter: staleAfter, now: now),
+            waiting: sessions(readMarkers(dir.appendingPathComponent(folders[1])), staleAfter: waitingStaleAfter, now: now)
+        )
+    }
+
+    /// One note per marker name ever cleared, written on every tool call: drop the old ones.
+    private static func sweepGone(_ dir: URL, now: Date) {
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
+            let path = dir.appendingPathComponent(name).path
+            if now.timeIntervalSince(modified(path) ?? .distantPast) > goneKeepFor { try? fm.removeItem(atPath: path) }
+        }
+    }
+
+    /// A session counts while its own marker or any of its subagent markers is alive and fresh.
+    static func sessions(_ markers: [Marker], staleAfter: TimeInterval, now: Date) -> [Session] {
+        var result: [Session] = []
+        for marker in markers.sorted(by: { $0.name < $1.name })
+        where marker.alive && now.timeIntervalSince(marker.lastSign) < staleAfter {
+            let parts = marker.name.split(separator: ".", maxSplits: 1)
+            let id = String(parts[0])
+            let isSubagent = parts.count == 2
+            if let index = result.firstIndex(where: { $0.id == id }) {
+                if isSubagent { result[index].subagents += 1 }
+            } else {
+                result.append(Session(id: id, agent: marker.agent, subagents: isSubagent ? 1 : 0))
+            }
+        }
+        return result
+    }
+
+    /// Reads one marker folder. Removes markers of dead processes: nothing will ever clear them otherwise.
+    static func readMarkers(_ dir: URL) -> [Marker] {
         let fm = FileManager.default
         guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return [] }
-        var result: [Session] = []
-        for name in names.sorted() where !name.hasPrefix(".") {
+        return names.filter { !$0.hasPrefix(".") }.compactMap { name in
             let url = dir.appendingPathComponent(name)
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
             var fields: [String: String] = [:]
             for line in text.split(separator: "\n") {
                 let pair = line.split(separator: "=", maxSplits: 1).map(String.init)
@@ -397,21 +471,12 @@ enum AgentActivity {
             }
             guard let pid = fields["pid"].flatMap({ Int32($0) }), kill(pid, 0) == 0 else {
                 try? fm.removeItem(at: url) // agent process is gone
-                continue
+                return Marker(name: name, agent: fields["agent"] ?? "?", alive: false, lastSign: .distantPast)
             }
             let markerDate = modified(url.path) ?? .distantPast
             let transcriptDate = fields["transcript"].flatMap(modified) ?? .distantPast
-            guard now.timeIntervalSince(max(markerDate, transcriptDate)) < staleAfter else { continue }
-            let parts = name.split(separator: ".", maxSplits: 1)
-            let id = String(parts[0])
-            let isSubagent = parts.count == 2
-            if let index = result.firstIndex(where: { $0.id == id }) {
-                if isSubagent { result[index].subagents += 1 }
-            } else {
-                result.append(Session(id: id, agent: fields["agent"] ?? "?", subagents: isSubagent ? 1 : 0))
-            }
+            return Marker(name: name, agent: fields["agent"] ?? "?", alive: true, lastSign: max(markerDate, transcriptDate))
         }
-        return result
     }
 
     /// "Claude 2 (субагентов 3), Codex 1"
@@ -429,6 +494,42 @@ enum AgentActivity {
     private static func modified(_ path: String) -> Date? {
         (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
     }
+}
+
+/// Calls back when a marker appears in or disappears from the marker folders, so the dot turns yellow and back right
+/// away instead of on the next tick. Effect only; what the markers mean is `AgentActivity`.
+final class MarkerWatcher {
+    private var sources: [DispatchSourceFileSystemObject] = []
+    private let onChange: () -> Void
+
+    init(onChange: @escaping () -> Void) {
+        self.onChange = onChange
+        start()
+    }
+
+    /// Creates the folders (the hook may not have run yet) and watches them; a folder removed or renamed is re-created.
+    private func start() {
+        sources.forEach { $0.cancel() }
+        sources = AgentActivity.folders.compactMap { name in
+            let url = AgentActivity.stateDir.appendingPathComponent(name)
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            let fd = open(url.path, O_EVTONLY)
+            guard fd >= 0 else { return nil }
+            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .delete, .rename], queue: .main)
+            source.setEventHandler { [weak self, weak source] in
+                guard let self, let source else { return }
+                if !source.data.isDisjoint(with: [.delete, .rename]) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.start() }
+                }
+                self.onChange()
+            }
+            source.setCancelHandler { close(fd) }
+            source.resume()
+            return source
+        }
+    }
+
+    deinit { sources.forEach { $0.cancel() } }
 }
 
 // MARK: - SleepOwner
@@ -557,7 +658,8 @@ enum Shutdown {
 
 // MARK: - Agent hooks setup
 
-/// Installs the hook script from the app bundle and wires it into Claude Code and Codex. Idempotent: run on every arm.
+/// Installs the hook script from the app bundle and wires it into Claude Code and Codex. Idempotent: runs when either
+/// agent toggle is switched on and at every launch once installed, so a newer app brings its newer events and script.
 /// Only touches its own entries (backup first); entries from older versions stay valid, the arguments never change meaning.
 /// Entries of the hook's LidAwake-era path are rewritten in place to the new path, so no group shifts and Codex trust
 /// keys of other hooks stay where they are.
@@ -568,24 +670,54 @@ enum AgentSetup {
     private static let legacyHookPath = home.appendingPathComponent(".local/bin/lidawake-agent-hook").path
     private static let legacyStateDir = home.appendingPathComponent(".local/state/lidawake").path
 
-    /// Event → hook argument; agent-hook.sh says what each argument does. Both agents document these events
-    /// (code.claude.com/docs/en/hooks, learn.chatgpt.com/docs/hooks); Interrupt needs Claude Code 2.1.335+.
-    private static let commonEvents = [
-        "UserPromptSubmit": "busy", "Stop": "idle", "Interrupt": "idle", "SessionEnd": "idle",
-        "SubagentStart": "subagent-start", "SubagentStop": "subagent-stop",
+    /// One hook entry: the argument (agent-hook.sh says what each does) and its matcher. Every entry runs in the
+    /// background (`"async": true`) so no agent ever waits for us; the hook orders its own writes by start time.
+    /// Claude Code ignores async on Interrupt and Codex on SessionEnd: those stay synchronous whatever the file says.
+    struct Hook {
+        let arg: String
+        /// Claude Code wants `"*"` on tool events; Codex trust (below) is computed for matcher-less groups only.
+        var matcher: String? = nil
+    }
+
+    /// Both agents document these events (code.claude.com/docs/en/hooks, learn.chatgpt.com/docs/hooks);
+    /// Interrupt needs Claude Code 2.1.335+.
+    private static let commonEvents: [String: Hook] = [
+        "UserPromptSubmit": Hook(arg: "busy"), "Stop": Hook(arg: "idle"), "Interrupt": Hook(arg: "idle"),
+        "SessionEnd": Hook(arg: "idle"),
+        "SubagentStart": Hook(arg: "subagent-start"), "SubagentStop": Hook(arg: "subagent-stop"),
     ]
+
+    /// «Waits for the user»: a permission dialog or an MCP elicitation is open; anything the agent does next ends it.
+    /// Not `Notification/idle_prompt` (comes ~60 s after the turn), not `PermissionDenied` (auto mode only).
+    static let claudeEvents = commonEvents.merging([
+        "StopFailure": Hook(arg: "idle"),
+        "PermissionRequest": Hook(arg: "wait", matcher: "*"),
+        "Elicitation": Hook(arg: "wait"),
+        "PostToolUse": Hook(arg: "resume", matcher: "*"),
+        "PostToolUseFailure": Hook(arg: "resume", matcher: "*"),
+        "ElicitationResult": Hook(arg: "resume"),
+    ]) { $1 }
+
+    /// Codex shows no hook for its questions to the user or plan approval: those stay grey.
+    static let codexEvents = commonEvents.merging([
+        "PermissionRequest": Hook(arg: "wait"),
+        "PreToolUse": Hook(arg: "resume"),
+        "PostToolUse": Hook(arg: "resume"),
+    ]) { $1 }
+
+    /// The hook was installed once (by either toggle): its settings entries are there too, maybe of an older set.
+    static var isInstalled: Bool { FileManager.default.fileExists(atPath: hookPath) }
 
     static func run() throws {
         _ = try installHook()
         let claudeDir = home.appendingPathComponent(".claude")
         if FileManager.default.fileExists(atPath: claudeDir.path) {
-            let events = commonEvents.merging(["StopFailure": "idle"]) { $1 }
-            _ = try merge(into: claudeDir.appendingPathComponent("settings.json"), events: events)
+            _ = try merge(into: claudeDir.appendingPathComponent("settings.json"), events: claudeEvents)
         }
         let codexDir = home.appendingPathComponent(".codex")
         if FileManager.default.fileExists(atPath: codexDir.path) {
             let hooksFile = codexDir.appendingPathComponent("hooks.json")
-            _ = try merge(into: hooksFile, events: commonEvents)
+            _ = try merge(into: hooksFile, events: codexEvents)
             _ = try trustCodexHooks(hooksFile, config: codexDir.appendingPathComponent("config.toml"))
         }
         // Settings no longer point at them; agent sessions started before this still do, until restarted.
@@ -605,6 +737,7 @@ enum AgentSetup {
         let labels = [
             "UserPromptSubmit": "user_prompt_submit", "Stop": "stop", "SessionEnd": "session_end", "Interrupt": "interrupt",
             "SubagentStart": "subagent_start", "SubagentStop": "subagent_stop",
+            "PermissionRequest": "permission_request", "PreToolUse": "pre_tool_use", "PostToolUse": "post_tool_use",
         ]
         var toml = (try? String(contentsOf: config, encoding: .utf8)) ?? ""
         // Codex keys by the canonical path (/tmp → /private/tmp), so resolve symlinks the same way.
@@ -616,9 +749,10 @@ enum AgentSetup {
                 guard group["matcher"] == nil else { continue }
                 for (handlerIndex, handler) in (group["hooks"] as? [[String: Any]] ?? []).enumerated() {
                     guard let command = handler["command"] as? String, command.hasPrefix(hookPath + " "),
-                          handler.count == 2, handler["type"] as? String == "command" else { continue }
+                          Set(handler.keys).isSubset(of: ["type", "command", "async"]),
+                          handler["type"] as? String == "command" else { continue }
                     let key = "\(keyPath):\(label):\(groupIndex):\(handlerIndex)"
-                    let hash = try codexHookHash(label: label, command: command)
+                    let hash = try codexHookHash(label: label, command: command, async: handler["async"] as? Bool ?? false)
                     if setTrustedHash(&toml, key: key, hash: hash) { changed = true }
                 }
             }
@@ -628,12 +762,13 @@ enum AgentSetup {
     }
 
     /// sha256 of compact, key-sorted JSON of the normalized hook; timeout defaults to 600, session_end and interrupt to 1
-    /// (the Codex hooks doc). Verified for user_prompt_submit/stop/session_end only; a wrong hash = Codex asks «Trust all».
-    private static func codexHookHash(label: String, command: String) throws -> String {
+    /// (the Codex hooks doc). Verified for user_prompt_submit/stop/session_end only (async false); a wrong hash =
+    /// Codex asks «Trust all».
+    private static func codexHookHash(label: String, command: String, async: Bool) throws -> String {
         let escaped = try JSONSerialization.data(withJSONObject: [command], options: [.withoutEscapingSlashes])
         let quoted = String(decoding: escaped, as: UTF8.self).dropFirst().dropLast()
         let timeout = label == "session_end" || label == "interrupt" ? 1 : 600
-        let json = "{\"event_name\":\"\(label)\",\"hooks\":[{\"async\":false,\"command\":\(quoted),\"timeout\":\(timeout),\"type\":\"command\"}]}"
+        let json = "{\"event_name\":\"\(label)\",\"hooks\":[{\"async\":\(async),\"command\":\(quoted),\"timeout\":\(timeout),\"type\":\"command\"}]}"
         return "sha256:" + SHA256.hash(data: Data(json.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -676,10 +811,12 @@ enum AgentSetup {
         return true
     }
 
-    /// Rewrites legacy-path entries to `hookPath`, then adds `{"hooks":[{"type":"command","command":"<hook> <arg>"}]}`
-    /// to each event that lacks it; keeps everything else.
+    /// Rewrites legacy-path entries to `hookPath` and marks our existing entries `"async": true` (both in place), then appends
+    /// `{"matcher"?,"hooks":[{"type":"command","command":"<hook> <arg>","async":true}]}` to each event that lacks that
+    /// command; keeps everything else. Appending, never inserting, keeps the group indices of existing entries, so Codex
+    /// trust keys of other hooks don't move.
     /// Note: JSONSerialization does not keep key order, so a rewritten file comes out sorted.
-    private static func merge(into url: URL, events: [String: String]) throws -> Bool {
+    private static func merge(into url: URL, events: [String: Hook]) throws -> Bool {
         var root: [String: Any] = [:]
         if let data = FileManager.default.contents(atPath: url.path), !data.isEmpty {
             guard let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -695,14 +832,22 @@ enum AgentSetup {
             hooks[event] = migrated.isEmpty ? nil : migrated
             changed = true
         }
-        for (event, arg) in events.sorted(by: { $0.key < $1.key }) {
-            let command = "\(hookPath) \(arg)"
+        for event in hooks.keys.sorted() {
+            guard let groups = hooks[event] as? [[String: Any]], let updated = makeAsync(groups) else { continue }
+            hooks[event] = updated
+            changed = true
+        }
+        for (event, hook) in events.sorted(by: { $0.key < $1.key }) {
+            let command = "\(hookPath) \(hook.arg)"
             var groups = hooks[event] as? [[String: Any]] ?? []
             let present = groups.contains { group in
                 (group["hooks"] as? [[String: Any]] ?? []).contains { $0["command"] as? String == command }
             }
             guard !present else { continue }
-            groups.append(["hooks": [["type": "command", "command": command]]])
+            let handler: [String: Any] = ["type": "command", "command": command, "async": true]
+            var group: [String: Any] = ["hooks": [handler]]
+            if let matcher = hook.matcher { group["matcher"] = matcher }
+            groups.append(group)
             hooks[event] = groups
             changed = true
         }
@@ -717,6 +862,26 @@ enum AgentSetup {
         data.append(0x0A)
         try data.write(to: url, options: .atomic)
         return true
+    }
+
+    /// One event's groups with our handlers switched to `"async": true` in place (entries from before 2026-12 ran
+    /// synchronously). nil = nothing to change.
+    private static func makeAsync(_ groups: [[String: Any]]) -> [[String: Any]]? {
+        var found = false
+        let result = groups.map { group -> [String: Any] in
+            guard let handlers = group["hooks"] as? [[String: Any]] else { return group }
+            var group = group
+            group["hooks"] = handlers.map { handler -> [String: Any] in
+                guard let command = handler["command"] as? String, command.hasPrefix(hookPath + " "),
+                      handler["async"] as? Bool != true else { return handler }
+                found = true
+                var handler = handler
+                handler["async"] = true
+                return handler
+            }
+            return group
+        }
+        return found ? result : nil
     }
 
     /// One event's groups with LidAwake-era handlers moved to `hookPath` in place (same group, same position);
@@ -824,57 +989,140 @@ enum Root {
 
 // MARK: - Icons
 
+/// The menu bar icon: a laptop with corner badges — cup top-left (idle), sun top-right (lid), agent dot bottom-right —
+/// and a power sign in the middle of its screen (shut down after agents). Pure drawing: state in, image out.
+///
+/// Not a template image: the yellow dot must stay yellow. So the monochrome part is drawn in an explicit ink colour
+/// taken from the status button's appearance, and the app redraws when that appearance changes.
 enum Icons {
-    private static var cache: [Int: NSImage] = [:]
+    struct State: Hashable {
+        var lidAwake = false
+        var idleAwake = false
+        var shutdownArmed = false
+        var dot: AgentActivity.Dot = .none
+    }
 
-    /// Laptop with badges: cup top-left (idle), power top-centre (shut down after agents), sun top-right (lid).
-    static func image(lidAwake: Bool, idleAwake: Bool, shutdownArmed: Bool) -> NSImage {
-        let key = (lidAwake ? 1 : 0) | (idleAwake ? 2 : 0) | (shutdownArmed ? 4 : 0)
+    private struct Key: Hashable {
+        let state: State
+        let dark: Bool
+    }
+
+    private static var cache: [Key: NSImage] = [:]
+
+    static let canvas = NSSize(width: 22, height: 16)
+    /// Every corner badge is fitted by its ink (not the symbol's padding) into a square this big…
+    static let badgeSide: CGFloat = 6
+    /// …this far in from both edges of the canvas…
+    static let badgeInset: CGFloat = 0.5
+    /// …over a round hole in the laptop this much wider on each side.
+    static let holeMargin: CGFloat = 1.2
+    /// `laptopcomputer` at 12 pt: its screen spans 2.4…10.0 pt from the bottom of the symbol's box.
+    static let laptopScreenMidY: CGFloat = (2.4 + 10.0) / 2
+
+    static let workingColor = NSColor(white: 0.55, alpha: 1)
+    static let waitingColor = NSColor(srgbRed: 1, green: 0.8, blue: 0, alpha: 1)
+
+    static func image(_ state: State, appearance: NSAppearance) -> NSImage {
+        let key = Key(state: state, dark: appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
         if let cached = cache[key] { return cached }
-        let image = make(lidAwake: lidAwake, idleAwake: idleAwake, shutdownArmed: shutdownArmed)
+        let image = make(state, ink: key.dark ? .white : .black)
         cache[key] = image
         return image
     }
 
-    static func make(lidAwake: Bool, idleAwake: Bool, shutdownArmed: Bool) -> NSImage {
-        let canvas = NSSize(width: 22, height: 16)
-        let image = NSImage(size: canvas, flipped: false) { rect in
-            guard let laptop = symbol("laptopcomputer", pointSize: 12, weight: .regular) else { return false }
-            let laptopOrigin = NSPoint(
-                x: rect.midX - laptop.size.width / 2,
-                y: rect.midY - laptop.size.height / 2
-            )
-            laptop.draw(at: laptopOrigin, from: .zero, operation: .sourceOver, fraction: 1)
+    static func make(_ state: State, ink: NSColor) -> NSImage {
+        NSImage(size: canvas, flipped: false) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext,
+                  let laptop = symbol("laptopcomputer", pointSize: 12, weight: .regular) else { return false }
+            let corner = { (x: CGFloat, y: CGFloat) in NSRect(x: x, y: y, width: badgeSide, height: badgeSide) }
+            let topLeft = corner(rect.minX + badgeInset, rect.maxY - badgeSide - badgeInset)
+            let topRight = corner(rect.maxX - badgeSide - badgeInset, rect.maxY - badgeSide - badgeInset)
+            let bottomRight = corner(rect.maxX - badgeSide - badgeInset, rect.minY + badgeInset)
+            let dotColor: NSColor? = switch state.dot {
+            case .none: nil
+            case .working: workingColor
+            case .waiting: waitingColor
+            }
 
-            var badges: [(NSImage, NSPoint)] = []
-            var screenBadge: (NSImage, NSPoint)?
-            if lidAwake, let sun = symbol("sun.max.fill", pointSize: 6, weight: .bold) {
-                badges.append((sun, NSPoint(x: rect.maxX - sun.size.width, y: rect.maxY - sun.size.height)))
-            }
-            if idleAwake, let cup = symbol("cup.and.saucer.fill", pointSize: 6, weight: .bold) {
-                badges.append((cup, NSPoint(x: rect.minX, y: rect.maxY - cup.size.height)))
-            }
-            // Inside the empty screen: no hole needed, never collides with the corner badges.
-            if shutdownArmed, let power = symbol("power", pointSize: 5, weight: .heavy) {
-                let screenMidY = laptopOrigin.y + laptop.size.height * 0.58
-                screenBadge = (power, NSPoint(x: rect.midX - power.size.width / 2, y: screenMidY - power.size.height / 2))
-            }
+            // Monochrome part in its own layer: drawn black, holes punched, then recoloured to `ink` in one pass.
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            let laptopOrigin = NSPoint(x: rect.midX - laptop.size.width / 2, y: rect.midY - laptop.size.height / 2)
+            laptop.draw(at: laptopOrigin, from: .zero, operation: .sourceOver, fraction: 1)
             // All holes first: a later hole must not bite into an earlier badge.
-            badges.forEach { punchHole(for: $0.0, at: $0.1) }
-            (badges + [screenBadge].compactMap { $0 }).forEach { $0.0.draw(at: $0.1, from: .zero, operation: .sourceOver, fraction: 1) }
+            if state.lidAwake { punchHole(around: topRight) }
+            if state.idleAwake { punchHole(around: topLeft) }
+            if dotColor != nil { punchHole(around: bottomRight) }
+            if state.lidAwake, let sun = badge("sun.max.fill") { drawFitted(sun, in: topRight) }
+            if state.idleAwake, let cup = badge("cup.and.saucer.fill") { drawFitted(cup, in: topLeft) }
+            // Inside the empty screen: no hole needed.
+            if state.shutdownArmed, let power = symbol("power", pointSize: 5, weight: .heavy) {
+                power.draw(at: NSPoint(x: rect.midX - power.size.width / 2,
+                                       y: laptopOrigin.y + laptopScreenMidY - power.size.height / 2),
+                           from: .zero, operation: .sourceOver, fraction: 1)
+            }
+            ink.setFill()
+            rect.fill(using: .sourceIn)
+            context.endTransparencyLayer()
+
+            if let dotColor {
+                dotColor.setFill()
+                NSBezierPath(ovalIn: bottomRight).fill()
+            }
             return true
         }
-        image.isTemplate = true
-        return image
+    }
+
+    /// A badge symbol with the box of its visible ink, measured once: symbols carry uneven transparent margins.
+    private static var badges: [String: (image: NSImage, ink: NSRect)] = [:]
+
+    private static func badge(_ name: String) -> (image: NSImage, ink: NSRect)? {
+        if let cached = badges[name] { return cached }
+        guard let image = symbol(name, pointSize: 12, weight: .bold), let ink = inkBounds(image) else { return nil }
+        badges[name] = (image, ink)
+        return (image, ink)
+    }
+
+    /// Scales the symbol so its ink fits `box` (by the longer side) and centres the ink in it.
+    private static func drawFitted(_ badge: (image: NSImage, ink: NSRect), in box: NSRect) {
+        let scale = box.width / max(badge.ink.width, badge.ink.height)
+        let origin = NSPoint(x: box.midX - (badge.ink.midX * scale), y: box.midY - (badge.ink.midY * scale))
+        badge.image.draw(in: NSRect(origin: origin, size: NSSize(width: badge.image.size.width * scale,
+                                                                 height: badge.image.size.height * scale)),
+                         from: .zero, operation: .sourceOver, fraction: 1)
+    }
+
+    /// Bounding box of pixels with alpha > 0.3, rendered at 40× so the box is accurate to 1/40 pt.
+    private static func inkBounds(_ image: NSImage) -> NSRect? {
+        let scale: CGFloat = 40
+        let width = Int(image.size.width * scale), height = Int(image.size.height * scale)
+        guard width > 0, height > 0,
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        image.draw(in: NSRect(x: 0, y: 0, width: width, height: height))
+        NSGraphicsContext.restoreGraphicsState()
+        var minX = width, maxX = -1, minY = height, maxY = -1
+        for y in 0..<height {
+            for x in 0..<width where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.3 {
+                minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+            }
+        }
+        guard maxX >= 0 else { return nil }
+        // Bitmap rows go top-down.
+        return NSRect(x: CGFloat(minX) / scale, y: CGFloat(height - 1 - maxY) / scale,
+                      width: CGFloat(maxX - minX + 1) / scale, height: CGFloat(maxY - minY + 1) / scale)
     }
 
     /// Punch a hole in the laptop outline so the badge reads clearly.
-    private static func punchHole(for symbol: NSImage, at origin: NSPoint) {
+    private static func punchHole(around box: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         context.saveGState()
         context.setBlendMode(.destinationOut)
         NSColor.black.setFill()
-        NSBezierPath(ovalIn: NSRect(origin: origin, size: symbol.size).insetBy(dx: -1.5, dy: -1.5)).fill()
+        NSBezierPath(ovalIn: box.insetBy(dx: -holeMargin, dy: -holeMargin)).fill()
         context.restoreGState()
     }
 
@@ -900,6 +1148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let toggleItem = NSMenuItem(title: "Не засыпать при закрытой крышке", action: #selector(toggle), keyEquivalent: "")
     private let idleItem = NSMenuItem(title: "Не засыпать от бездействия (экран гаснет)", action: #selector(toggleIdle), keyEquivalent: "")
     private let agentsItem = NSMenuItem(title: "Выключить Mac, когда агенты закончат работу", action: #selector(toggleAgents), keyEquivalent: "")
+    private let agentStatusItem = NSMenuItem(title: "Статус агентов в иконке", action: #selector(toggleAgentStatus), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Запускать при входе", action: #selector(toggleLoginItem), keyEquivalent: "")
     private let limitsAnchor = NSMenuItem.separator()
     private var limitItems: [NSMenuItem] = []
@@ -914,7 +1163,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var shutdown: AgentShutdown.State = .off
     /// Shown exactly while `shutdown` is `.countdown`.
     private var countdownWindow: (timer: Timer, panel: NSPanel, label: NSTextField)?
-    private var busyAgents: [AgentActivity.Session] = []
+    private var agents = AgentActivity.Snapshot()
+    /// «Статус агентов в иконке». Hooks are needed while this or the shutdown mode is on.
+    private static let agentStatusKey = "agentStatusInIcon"
+    private var agentStatusOn: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.agentStatusKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.agentStatusKey) }
+    }
+    /// Agents are read (and the dot drawn) only while something needs them.
+    private var watchesAgents: Bool { agentStatusOn || shutdown != .off }
+    private var markerWatcher: MarkerWatcher?
+    private var agentsRefreshPending = false
+    private var appearanceObservation: NSKeyValueObservation?
 
     private static let addedProvidersKey = "limitProviders"
     private var addedProviders: [UsageLimits.Provider] {
@@ -929,8 +1189,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Before 2026-12 one flag said «held for agents».
         if UserDefaults.standard.bool(forKey: "agentsHoldActive") { owners = [.agents] }
         UserDefaults.standard.removeObject(forKey: "agentsHoldActive")
+        // First launch with this setting: on if the hooks are already there (installed earlier by the shutdown mode).
+        if UserDefaults.standard.object(forKey: Self.agentStatusKey) == nil { agentStatusOn = AgentSetup.isInstalled }
+        // An app update may bring new hook events or a fixed script; quiet: nothing was asked for right now.
+        if AgentSetup.isInstalled { try? AgentSetup.run() }
         buildMenu()
         item.menu = menu
+        // Not a template image (the dot has a colour): redraw in the new ink when the menu bar turns light/dark.
+        appearanceObservation = item.button?.observe(\.effectiveAppearance) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.render() }
+        }
         tick()
         rebuildLimits()
         refreshLimits()
@@ -961,6 +1229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleItem.target = self
         idleItem.target = self
         agentsItem.target = self
+        agentStatusItem.target = self
         loginItem.target = self
         menu.addItem(statusLine)
         errorLine.target = self
@@ -968,6 +1237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(toggleItem)
         menu.addItem(idleItem)
         menu.addItem(agentsItem)
+        menu.addItem(agentStatusItem)
         menu.addItem(limitsAnchor)
         menu.addItem(.separator())
         menu.addItem(loginItem)
@@ -981,7 +1251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         awake = PowerManagement.isSleepDisabled() ?? false
-        busyAgents = shutdown == .off ? [] : AgentActivity.busySessions(now: Date())
+        agents = watchesAgents ? AgentActivity.snapshot(now: Date()) : .init()
         render()
         refreshLimits()
     }
@@ -1037,6 +1307,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tick()
     }
 
+    /// The dot only: no root rights needed, the shutdown mode stays as it is.
+    @objc private func toggleAgentStatus() {
+        if agentStatusOn {
+            agentStatusOn = false
+        } else {
+            guard setUpAgents() else { return }
+            agentStatusOn = true
+        }
+        tick()
+    }
+
+    /// A burst of marker changes (subagents, parallel tools) becomes one refresh.
+    private func agentsChanged() {
+        guard watchesAgents, !agentsRefreshPending else { return }
+        agentsRefreshPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.agentsRefreshPending = false
+            self?.tick()
+        }
+    }
+
     /// Wires the hooks (and Codex trust) before arming; silent unless it fails.
     private func setUpAgents() -> Bool {
         do {
@@ -1074,8 +1365,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Timer, wake, the countdown deadline: read the system, let the blocks decide, run, draw.
     @objc private func tick() {
         readSleep()
-        busyAgents = shutdown == .off ? [] : AgentActivity.busySessions(now: Date())
-        send(.tick(busy: !busyAgents.isEmpty, now: Date()))
+        if watchesAgents && markerWatcher == nil {
+            markerWatcher = MarkerWatcher { [weak self] in self?.agentsChanged() }
+        }
+        agents = watchesAgents ? AgentActivity.snapshot(now: Date()) : .init()
+        send(.tick(busy: agents.isBusy, now: Date()))
         render()
     }
 
@@ -1084,16 +1378,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let idle = IdleSleepAssertion.isHeld
         let manual = owners.contains(.manual)
         let button = statusItem?.button
-        button?.image = Icons.image(lidAwake: awake, idleAwake: idle, shutdownArmed: shutdown != .off)
+        // `agents` is empty while not watched, so the dot is gone with the toggle off.
+        let dot = agentStatusOn ? agents.dot : .none
+        if let button {
+            button.image = Icons.image(
+                .init(lidAwake: awake, idleAwake: idle, shutdownArmed: shutdown != .off, dot: dot),
+                appearance: button.effectiveAppearance
+            )
+        }
         var lines = [awake ? "Крышка закрыта — ноут НЕ засыпает" : "Крышка закрыта — ноут засыпает"]
         if idle { lines.append("Бездействие — НЕ засыпает") }
         if shutdown != .off { lines.append(armedText) }
+        if agentStatusOn { lines.append(agents.isBusy ? "Агенты: " + agents.summary : "Агенты: никто не работает") }
         button?.toolTip = lines.joined(separator: "\n")
         statusLine.title = shutdown != .off ? "Сейчас: " + armedText
             : awake || idle ? "Сейчас: не засыпает" : "Сейчас: засыпает как обычно"
         toggleItem.state = manual ? .on : .off
         idleItem.state = idle ? .on : .off
         agentsItem.state = shutdown != .off ? .on : .off
+        agentStatusItem.state = agentStatusOn ? .on : .off
         errorLine.isHidden = backgroundError == nil
         errorLine.isEnabled = backgroundError.map { if case .notPermitted = $0 { return true } else { return false } } ?? false
         errorLine.title = backgroundError.map(Self.errorText) ?? ""
@@ -1103,7 +1406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var armedText: String {
         switch shutdown {
         case .off, .waiting: return "выключусь, когда агент начнёт и закончит ход"
-        case .busy: return "выключусь после агентов: " + AgentActivity.summary(busyAgents)
+        case .busy: return "выключусь после агентов: " + agents.summary
         case .quiet(let until):
             return "агенты затихли — через \(Self.secondsLeft(until)) с спрошу про выключение"
         case .countdown: return "агенты закончили — выключаюсь"
