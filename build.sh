@@ -10,6 +10,7 @@ mkdir -p "$APP/Contents/MacOS"
 cp Info.plist "$APP/Contents/Info.plist"
 mkdir -p "$APP/Contents/Resources"
 cp agent-hook.sh "$APP/Contents/Resources/agent-hook.sh"
+cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 swiftc -O -o "$APP/Contents/MacOS/AgentPanel" main.swift -framework AppKit -framework ServiceManagement
 codesign --force --sign - "$APP"
 echo "built $APP"
