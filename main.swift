@@ -6,13 +6,7 @@ import ServiceManagement
 // MARK: - pmset
 
 enum PowerManagement {
-    private static let sudoPath = "/usr/bin/sudo"
-    private static let pmsetPath = "/usr/bin/pmset"
-
-    enum SetError: Error {
-        case sudoNotConfigured(String)
-        case failed(String)
-    }
+    static let pmsetPath = "/usr/bin/pmset"
 
     /// nil when `pmset -g` could not be read or has no SleepDisabled line.
     static func isSleepDisabled() -> Bool? {
@@ -27,16 +21,6 @@ enum PowerManagement {
             return parts[1] == "1"
         }
         return nil
-    }
-
-    static func setSleepDisabled(_ disabled: Bool) -> Result<Void, SetError> {
-        let result = Shell.run(sudoPath, ["-n", pmsetPath, "-a", "disablesleep", disabled ? "1" : "0"])
-        guard result.status != 0 else { return .success(()) }
-        let text = ((result.stderr ?? "") + (result.stdout ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.localizedCaseInsensitiveContains("password") {
-            return .failure(.sudoNotConfigured(text))
-        }
-        return .failure(.failed(text))
     }
 }
 
@@ -291,6 +275,45 @@ enum UsageLimits {
     }
 }
 
+// MARK: - LimitsCache
+
+/// What the menu shows for one provider, and when to ask again. All three policies live here:
+/// throttling, 429's «come back later», and keeping the last good numbers through a 429.
+struct LimitsCache {
+    /// Menu opens reuse the last answer instead of hammering the endpoint.
+    static let minInterval: TimeInterval = 60
+
+    var rows: [UsageLimits.Row]? = nil
+    var plan: String? = nil
+    var nextFetch: Date = .distantPast
+    var hasData = false
+
+    func shouldFetch(_ now: Date) -> Bool { now >= nextFetch }
+
+    func started(_ now: Date) -> LimitsCache {
+        var next = self
+        next.nextFetch = now.addingTimeInterval(Self.minInterval)
+        return next
+    }
+
+    func apply(_ result: Result<UsageLimits.Usage, UsageLimits.Failure>, login: String) -> LimitsCache {
+        var next = self
+        switch result {
+        case .success(let usage):
+            next.plan = usage.plan
+            next.hasData = true
+        case .failure(.rateLimited(let until)):
+            next.nextFetch = until
+            // Keep showing the last good numbers; they are at most a few minutes old.
+            if hasData { return next }
+        case .failure:
+            next.hasData = false
+        }
+        next.rows = UsageLimits.rows(result, login: login)
+        return next
+    }
+}
+
 /// Menu row like claude.ai's: "Weekly      2% · Resets 4d" with a bar underneath.
 final class LimitRowView: NSView {
     private let limit: UsageLimits.Window
@@ -344,6 +367,7 @@ final class LimitRowView: NSView {
 // MARK: - Agent activity
 
 /// Busy agent sessions, from markers written by `lidawake-agent-hook` (Claude Code / Codex hooks).
+/// The marker contract (names, fields, what counts as alive) is the comment at the top of agent-hook.sh.
 enum AgentActivity {
     static let markersDir = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".local/state/lidawake/busy")
@@ -354,14 +378,17 @@ enum AgentActivity {
     struct Session {
         let id: String
         let agent: String
+        /// Live subagents of this session (markers `<session>.<agent_id>`).
+        var subagents = 0
     }
 
-    static func busySessions() -> [Session] {
+    /// A session is busy while its turn marker or any of its subagent markers is alive. Removes markers of dead processes.
+    static func busySessions(in dir: URL = markersDir, now: Date) -> [Session] {
         let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: markersDir.path) else { return [] }
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return [] }
         var result: [Session] = []
-        for name in names where !name.hasPrefix(".") {
-            let url = markersDir.appendingPathComponent(name)
+        for name in names.sorted() where !name.hasPrefix(".") {
+            let url = dir.appendingPathComponent(name)
             guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
             var fields: [String: String] = [:]
             for line in text.split(separator: "\n") {
@@ -374,23 +401,135 @@ enum AgentActivity {
             }
             let markerDate = modified(url.path) ?? .distantPast
             let transcriptDate = fields["transcript"].flatMap(modified) ?? .distantPast
-            guard Date().timeIntervalSince(max(markerDate, transcriptDate)) < staleAfter else { continue }
-            result.append(Session(id: name, agent: fields["agent"] ?? "?"))
+            guard now.timeIntervalSince(max(markerDate, transcriptDate)) < staleAfter else { continue }
+            let parts = name.split(separator: ".", maxSplits: 1)
+            let id = String(parts[0])
+            let isSubagent = parts.count == 2
+            if let index = result.firstIndex(where: { $0.id == id }) {
+                if isSubagent { result[index].subagents += 1 }
+            } else {
+                result.append(Session(id: id, agent: fields["agent"] ?? "?", subagents: isSubagent ? 1 : 0))
+            }
         }
         return result
     }
 
-    /// "Claude 2, Codex 1"
+    /// "Claude 2 (субагентов 3), Codex 1"
     static func summary(_ sessions: [Session]) -> String {
         let names = ["claude": "Claude", "codex": "Codex"]
         return Dictionary(grouping: sessions, by: \.agent)
             .sorted { $0.key < $1.key }
-            .map { "\(names[$0.key] ?? $0.key) \($0.value.count)" }
+            .map { agent, list in
+                let subagents = list.reduce(0) { $0 + $1.subagents }
+                return "\(names[agent] ?? agent) \(list.count)" + (subagents > 0 ? " (субагентов \(subagents))" : "")
+            }
             .joined(separator: ", ")
     }
 
     private static func modified(_ path: String) -> Date? {
         (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+    }
+}
+
+// MARK: - SleepOwner
+
+/// Who wants `disablesleep` on. One rule: it is on exactly while the set of owners is not empty.
+enum SleepOwner {
+    enum Owner: String {
+        /// The «Не засыпать при закрытой крышке» checkbox.
+        case manual
+        /// `AgentShutdown` holding sleep until the shutdown.
+        case agents
+    }
+
+    /// Someone ran `pmset disablesleep` by hand: take the system's value as the truth. nil = unreadable, keep ours.
+    static func adopt(_ owners: Set<Owner>, system: Bool?) -> Set<Owner> {
+        guard let system else { return owners }
+        if system && owners.isEmpty { return [.manual] }
+        if !system && !owners.isEmpty { return [] }
+        return owners
+    }
+
+    /// What to give `pmset`; nil = already right.
+    static func command(_ owners: Set<Owner>, system: Bool) -> Bool? {
+        let want = !owners.isEmpty
+        return system == want ? nil : want
+    }
+}
+
+// MARK: - AgentShutdown
+
+/// «Выключить Mac, когда агенты закончат»: a pure state machine. The app feeds it events and runs the effects.
+/// Never persisted: a stale «on» must not power the Mac off some other day.
+///
+///   off ──arm──► waiting ──busy──► busy ──quiet──► quiet(60 s, no window) ──► countdown(60 s, window) ──► shuttingDown
+///                                   ▲                     │                        │                     │ forceAt
+///                                   └──── busy again ─────┴────────────────────────┘                     ▼ shutdownForce
+///   disarm / «Отмена» from anywhere ──► off (+ sleepIfLidClosed if sleep was held)
+enum AgentShutdown {
+    /// All agents quiet this long before the countdown window shows: a new turn may still be on its way.
+    static let quietSeconds: TimeInterval = 60
+    static let countdownSeconds: TimeInterval = 60
+    /// Graceful shutdown gets this long before the forced one.
+    static let forceAfter: TimeInterval = 60
+
+    enum State: Equatable {
+        case off
+        /// Armed, no agent seen busy yet: shut down only after a busy → idle transition.
+        case waiting
+        case busy
+        case quiet(until: Date)
+        case countdown(deadline: Date)
+        /// Graceful shutdown sent; `forceAt` nil once the forced one went out. Sleep stays held, no sleepnow.
+        case shuttingDown(forceAt: Date?)
+
+        /// disablesleep must be held for agents: a closed lid must not sleep before the shutdown.
+        var holdsSleep: Bool {
+            switch self {
+            case .off, .waiting: return false
+            case .busy, .quiet, .countdown, .shuttingDown: return true
+            }
+        }
+    }
+
+    enum Event {
+        case arm
+        /// Unchecked in the menu or «Отмена» in the countdown window.
+        case disarm
+        case tick(busy: Bool, now: Date)
+    }
+
+    enum Effect: Equatable {
+        case shutdownGraceful
+        case shutdownForce
+        /// Sleep is no longer held for agents; with the lid closed the Mac would sit awake until some event.
+        case sleepIfLidClosed
+    }
+
+    static func reduce(_ state: State, _ event: Event) -> (State, [Effect]) {
+        switch (state, event) {
+        case (.off, .arm):
+            return (.waiting, [])
+        case (_, .arm), (.off, .disarm), (.off, .tick):
+            return (state, [])
+        case (_, .disarm):
+            return (.off, state.holdsSleep ? [.sleepIfLidClosed] : [])
+        case (.shuttingDown(let forceAt), .tick(_, let now)):
+            guard let forceAt, now >= forceAt else { return (state, []) }
+            return (.shuttingDown(forceAt: nil), [.shutdownForce])
+        case (_, .tick(busy: true, _)):
+            return (.busy, [])
+        case (.waiting, .tick(busy: false, _)):
+            return (.waiting, [])
+        case (.busy, .tick(busy: false, let now)):
+            return (.quiet(until: now.addingTimeInterval(quietSeconds)), [])
+        case (.quiet(let until), .tick(busy: false, let now)):
+            guard now >= until else { return (state, []) }
+            return (.countdown(deadline: now.addingTimeInterval(countdownSeconds)), [])
+        case (.countdown(let deadline), .tick(busy: false, let now)):
+            guard now >= deadline else { return (state, []) }
+            return (.shuttingDown(forceAt: now.addingTimeInterval(forceAfter)), [.shutdownGraceful])
+        }
     }
 }
 
@@ -402,7 +541,7 @@ enum Clamshell {
     }
 
     static func sleepNow() {
-        _ = Shell.run("/usr/bin/pmset", ["sleepnow"])
+        _ = Shell.run(PowerManagement.pmsetPath, ["sleepnow"])
     }
 }
 
@@ -413,46 +552,37 @@ enum Shutdown {
             _ = Shell.run("/usr/bin/osascript", ["-e", "tell application \"loginwindow\" to «event aevtshut»"])
         }
     }
-
-    /// Kills whatever blocked the graceful one. Needs the sudoers line.
-    static func force() -> Result<Void, PowerManagement.SetError> {
-        let result = Shell.run("/usr/bin/sudo", ["-n", "/sbin/shutdown", "-h", "now"])
-        guard result.status != 0 else { return .success(()) }
-        let text = ((result.stderr ?? "") + (result.stdout ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
-        return .failure(text.localizedCaseInsensitiveContains("password") ? .sudoNotConfigured(text) : .failed(text))
-    }
+    // The forced one is `Root.run(.shutdownNow)`.
 }
 
 // MARK: - Agent hooks setup
 
 /// Installs the hook script from the app bundle and wires it into Claude Code and Codex. Idempotent: run on every arm.
+/// Only adds its own entries (backup first); entries from older versions stay valid, the arguments never change meaning.
 enum AgentSetup {
     private static let home = FileManager.default.homeDirectoryForCurrentUser
     static let hookPath = home.appendingPathComponent(".local/bin/lidawake-agent-hook").path
 
-    struct Report {
-        var changed: [String] = []
-    }
+    /// Event → hook argument; agent-hook.sh says what each argument does. Both agents document these events
+    /// (code.claude.com/docs/en/hooks, learn.chatgpt.com/docs/hooks); Interrupt needs Claude Code 2.1.335+.
+    private static let commonEvents = [
+        "UserPromptSubmit": "busy", "Stop": "idle", "Interrupt": "idle", "SessionEnd": "idle",
+        "SubagentStart": "subagent-start", "SubagentStop": "subagent-stop",
+    ]
 
-    static func run() throws -> Report {
-        var report = Report()
-        if try installHook() { report.changed.append("скрипт хука") }
+    static func run() throws {
+        _ = try installHook()
         let claudeDir = home.appendingPathComponent(".claude")
         if FileManager.default.fileExists(atPath: claudeDir.path) {
-            let events = ["UserPromptSubmit": "busy", "Stop": "idle", "StopFailure": "idle", "SessionEnd": "idle"]
-            if try merge(into: claudeDir.appendingPathComponent("settings.json"), events: events) {
-                report.changed.append("Claude Code")
-            }
+            let events = commonEvents.merging(["StopFailure": "idle"]) { $1 }
+            _ = try merge(into: claudeDir.appendingPathComponent("settings.json"), events: events)
         }
         let codexDir = home.appendingPathComponent(".codex")
         if FileManager.default.fileExists(atPath: codexDir.path) {
-            let events = ["UserPromptSubmit": "busy", "Stop": "idle", "SessionEnd": "idle"]
             let hooksFile = codexDir.appendingPathComponent("hooks.json")
-            let merged = try merge(into: hooksFile, events: events)
-            let trusted = try trustCodexHooks(hooksFile, config: codexDir.appendingPathComponent("config.toml"))
-            if merged || trusted { report.changed.append("Codex") }
+            _ = try merge(into: hooksFile, events: commonEvents)
+            _ = try trustCodexHooks(hooksFile, config: codexDir.appendingPathComponent("config.toml"))
         }
-        return report
     }
 
     // MARK: Codex hook trust
@@ -464,7 +594,10 @@ enum AgentSetup {
         guard let data = FileManager.default.contents(atPath: hooksFile.path),
               let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let hooks = root["hooks"] as? [String: Any] else { return false }
-        let labels = ["UserPromptSubmit": "user_prompt_submit", "Stop": "stop", "SessionEnd": "session_end"]
+        let labels = [
+            "UserPromptSubmit": "user_prompt_submit", "Stop": "stop", "SessionEnd": "session_end", "Interrupt": "interrupt",
+            "SubagentStart": "subagent_start", "SubagentStop": "subagent_stop",
+        ]
         var toml = (try? String(contentsOf: config, encoding: .utf8)) ?? ""
         // Codex keys by the canonical path (/tmp → /private/tmp), so resolve symlinks the same way.
         let keyPath = realpath(hooksFile.path, nil).map { defer { free($0) }; return String(cString: $0) } ?? hooksFile.path
@@ -486,11 +619,12 @@ enum AgentSetup {
         return changed
     }
 
-    /// sha256 of compact, key-sorted JSON of the normalized hook; timeout defaults to 600, session_end to 1.
+    /// sha256 of compact, key-sorted JSON of the normalized hook; timeout defaults to 600, session_end and interrupt to 1
+    /// (the Codex hooks doc). Verified for user_prompt_submit/stop/session_end only; a wrong hash = Codex asks «Trust all».
     private static func codexHookHash(label: String, command: String) throws -> String {
         let escaped = try JSONSerialization.data(withJSONObject: [command], options: [.withoutEscapingSlashes])
         let quoted = String(decoding: escaped, as: UTF8.self).dropFirst().dropLast()
-        let timeout = label == "session_end" ? 1 : 600
+        let timeout = label == "session_end" || label == "interrupt" ? 1 : 600
         let json = "{\"event_name\":\"\(label)\",\"hooks\":[{\"async\":false,\"command\":\(quoted),\"timeout\":\(timeout),\"type\":\"command\"}]}"
         return "sha256:" + SHA256.hash(data: Data(json.utf8)).map { String(format: "%02x", $0) }.joined()
     }
@@ -571,26 +705,51 @@ enum AgentSetup {
     }
 }
 
-// MARK: - Privileges
+// MARK: - Root
 
-/// One sudoers rule for everything LidAwake runs as root, installed via the standard macOS password dialog.
-enum Privileges {
-    static let commands = [
-        "/usr/bin/pmset -a disablesleep 1",
-        "/usr/bin/pmset -a disablesleep 0",
-        "/sbin/shutdown -h now",
-    ]
+/// Everything LidAwake runs as root. The sudoers rule is built from this list, so it always matches what we run.
+enum RootCommand: Equatable {
+    case disableSleep(Bool)
+    /// Kills whatever blocked the graceful shutdown.
+    case shutdownNow
+
+    static let all: [RootCommand] = [.disableSleep(true), .disableSleep(false), .shutdownNow]
+
+    var argv: [String] {
+        switch self {
+        case .disableSleep(let on): return [PowerManagement.pmsetPath, "-a", "disablesleep", on ? "1" : "0"]
+        case .shutdownNow: return ["/sbin/shutdown", "-h", "now"]
+        }
+    }
+}
+
+/// One sudoers rule for all of `RootCommand`, installed via the standard macOS password dialog; `sudo -n` to run.
+enum Root {
+    enum Failure: Error {
+        /// No NOPASSWD rule (yet, or an outdated one): ask the user to install it.
+        case notPermitted
+        case failed(String)
+    }
+
     private static let target = "/etc/sudoers.d/lidawake"
 
     static var rule: String {
-        "\(NSUserName()) ALL=(root) NOPASSWD: " + commands.joined(separator: ", ") + "\n"
+        "\(NSUserName()) ALL=(root) NOPASSWD: " + RootCommand.all.map { $0.argv.joined(separator: " ") }.joined(separator: ", ") + "\n"
+    }
+
+    static func run(_ command: RootCommand) -> Result<Void, Failure> {
+        let result = Shell.run("/usr/bin/sudo", ["-n"] + command.argv)
+        guard result.status != 0 else { return .success(()) }
+        let text = ((result.stderr ?? "") + (result.stdout ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
+        return .failure(text.localizedCaseInsensitiveContains("password") ? .notPermitted : .failed(text))
     }
 
     /// Every command has a NOPASSWD rule. `sudo -l <cmd>` also says yes for `(ALL) ALL`, so read the rules themselves.
-    static var isGranted: Bool {
-        guard let rules = Shell.run("/usr/bin/sudo", ["-n", "-l"]).stdout else { return false }
+    static func check() -> Result<Void, Failure> {
+        guard let rules = Shell.run("/usr/bin/sudo", ["-n", "-l"]).stdout else { return .failure(.notPermitted) }
         let lines = rules.split(separator: "\n").filter { $0.contains("NOPASSWD") }
-        return commands.allSatisfy { command in lines.contains { $0.contains(command) } }
+        let granted = RootCommand.all.allSatisfy { command in lines.contains { $0.contains(command.argv.joined(separator: " ")) } }
+        return granted ? .success(()) : .failure(.notPermitted)
     }
 
     enum InstallError: Error {
@@ -689,35 +848,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let menu = NSMenu()
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    /// Background root failures land here (no modal from a timer). `notPermitted` is clickable: asks for the rights.
+    private let errorLine = NSMenuItem(title: "", action: #selector(errorLineClicked), keyEquivalent: "")
+    private var backgroundError: Root.Failure?
     private let toggleItem = NSMenuItem(title: "Не засыпать при закрытой крышке", action: #selector(toggle), keyEquivalent: "")
     private let idleItem = NSMenuItem(title: "Не засыпать от бездействия (экран гаснет)", action: #selector(toggleIdle), keyEquivalent: "")
     private let agentsItem = NSMenuItem(title: "Выключить Mac, когда агенты закончат работу", action: #selector(toggleAgents), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Запускать при входе", action: #selector(toggleLoginItem), keyEquivalent: "")
     private let limitsAnchor = NSMenuItem.separator()
     private var limitItems: [NSMenuItem] = []
-    private var limitRows: [String: [UsageLimits.Row]] = [:]
-    private var limitPlans: [String: String] = [:]
-    /// Per provider: no request before this. Menu opens reuse the last answer instead of hammering the endpoint.
-    private var nextLimitsFetch: [String: Date] = [:]
-    private var limitsHaveData: Set<String> = []
-    private static let limitsMinInterval: TimeInterval = 60
+    private var limits: [String: LimitsCache] = [:]
 
-    /// disablesleep=1 was set by us for agents, not by the user. Persisted so a restart can release it.
-    private static let agentsHoldKey = "agentsHoldActive"
-    /// One-shot, never persisted: a stale "on" must not power the Mac off some other day.
-    private var shutdownArmed = false
-    /// Shut down only after a busy → idle transition seen while armed.
-    private var sawBusy = false
-    private var countdown: (timer: Timer, alert: NSAlert, deadline: Date)?
-    private static let countdownSeconds: TimeInterval = 60
-    /// Graceful shutdown gets this long before the forced one.
-    private static let forceAfter: TimeInterval = 60
-    private var agentsHold: Bool {
-        get { UserDefaults.standard.bool(forKey: Self.agentsHoldKey) }
-        set { UserDefaults.standard.set(newValue, forKey: Self.agentsHoldKey) }
+    /// Owners of disablesleep=1. Persisted so a restart can release what agents held.
+    private static let ownersKey = "sleepOwners"
+    private var owners: Set<SleepOwner.Owner> {
+        get { Set((UserDefaults.standard.stringArray(forKey: Self.ownersKey) ?? []).compactMap(SleepOwner.Owner.init)) }
+        set { UserDefaults.standard.set(newValue.map(\.rawValue).sorted(), forKey: Self.ownersKey) }
     }
+    private var shutdown: AgentShutdown.State = .off
+    /// Shown exactly while `shutdown` is `.countdown`.
+    private var countdownWindow: (timer: Timer, alert: NSAlert)?
     private var busyAgents: [AgentActivity.Session] = []
-    private var agentsError: String?
 
     private static let addedProvidersKey = "limitProviders"
     private var addedProviders: [UsageLimits.Provider] {
@@ -728,14 +879,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item
+        // Before 2026-12 one flag said «held for agents».
+        if UserDefaults.standard.bool(forKey: "agentsHoldActive") { owners = [.agents] }
+        UserDefaults.standard.removeObject(forKey: "agentsHoldActive")
         buildMenu()
         item.menu = menu
-        refresh()
+        tick()
         rebuildLimits()
         refreshLimits()
-        timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.refresh() }
+        // .common: keeps ticking while a modal alert or the menu is open.
+        let ticker = Timer(timeInterval: 10, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(ticker, forMode: .common)
+        timer = ticker
         NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(refresh), name: NSWorkspace.didWakeNotification, object: nil
+            self, selector: #selector(tick), name: NSWorkspace.didWakeNotification, object: nil
         )
         registerLoginItemOnFirstLaunch()
     }
@@ -749,6 +906,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         agentsItem.target = self
         loginItem.target = self
         menu.addItem(statusLine)
+        errorLine.target = self
+        menu.addItem(errorLine)
         menu.addItem(toggleItem)
         menu.addItem(idleItem)
         menu.addItem(agentsItem)
@@ -764,54 +923,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Actions
 
     func menuWillOpen(_ menu: NSMenu) {
-        refresh()
+        awake = PowerManagement.isSleepDisabled() ?? false
+        busyAgents = shutdown == .off ? [] : AgentActivity.busySessions(now: Date())
+        render()
         refreshLimits()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if agentsHold, case .success = PowerManagement.setSleepDisabled(false) { agentsHold = false }
+        var wish = owners
+        wish.remove(.agents)
+        if wish != owners { setOwners(wish, interactive: false) }
     }
 
+    /// Only the user's own wish; while agents hold sleep too, `pmset` may not change at all.
     @objc private func toggle() {
-        // Held for agents: the switch shows off; clicking it keeps sleep disabled, now as the user's own choice.
-        if agentsHold && awake {
-            agentsHold = false
-            refresh()
-            return
+        readSleep()
+        var wish = owners
+        if wish.contains(.manual) { wish.remove(.manual) } else { wish.insert(.manual) }
+        setOwners(wish, interactive: true) { [weak self] in self?.toggle() }
+        render()
+    }
+
+    private func readSleep() {
+        let system = PowerManagement.isSleepDisabled()
+        awake = system ?? false
+        owners = SleepOwner.adopt(owners, system: system)
+    }
+
+    /// Brings disablesleep in line with `wish`; stores it only if `pmset` agreed.
+    @discardableResult
+    private func setOwners(_ wish: Set<SleepOwner.Owner>, interactive: Bool, retry: (() -> Void)? = nil) -> Bool {
+        if let want = SleepOwner.command(wish, system: awake) {
+            guard root(Root.run(.disableSleep(want)), interactive: interactive, retry: retry) else { return false }
+            awake = want
         }
-        let result = PowerManagement.setSleepDisabled(!awake)
-        refresh()
-        guard case .failure(let error) = result else { return }
-        present(error) { [weak self] in self?.toggle() }
+        owners = wish
+        return true
     }
 
     @objc private func toggleIdle() {
         if !IdleSleepAssertion.set(!IdleSleepAssertion.isHeld) {
             presentGeneric("Не удалось включить", "IOPMAssertionCreateWithName вернул ошибку")
         }
-        refresh()
+        render()
     }
 
     @objc private func toggleAgents() {
-        if shutdownArmed {
-            shutdownArmed = false
-            cancelCountdown()
+        readSleep()
+        if shutdown != .off {
+            send(.disarm)
         } else {
-            guard Privileges.isGranted else {
-                present(.sudoNotConfigured("")) { [weak self] in self?.toggleAgents() }
-                return
-            }
+            guard root(Root.check(), interactive: true, retry: { [weak self] in self?.toggleAgents() }) else { return }
             guard setUpAgents() else { return }
-            shutdownArmed = true
-            sawBusy = false
+            send(.arm)
         }
-        refresh()
+        tick()
     }
 
     /// Wires the hooks (and Codex trust) before arming; silent unless it fails.
     private func setUpAgents() -> Bool {
         do {
-            _ = try AgentSetup.run()
+            try AgentSetup.run()
             return true
         } catch {
             presentGeneric("Не удалось подключить агентов", error.localizedDescription)
@@ -830,7 +1002,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch {
             presentGeneric("Не удалось изменить автозапуск", error.localizedDescription)
         }
-        refresh()
+        render()
     }
 
     private func registerLoginItemOnFirstLaunch() {
@@ -842,130 +1014,119 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: State
 
-    @objc private func refresh() {
-        awake = PowerManagement.isSleepDisabled() ?? false
-        if agentsHold && !awake { agentsHold = false } // someone ran pmset disablesleep 0 by hand
-        busyAgents = shutdownArmed ? AgentActivity.busySessions() : []
-        if !busyAgents.isEmpty {
-            sawBusy = true
-            cancelCountdown()
-        }
-        applyAgentsHold()
-        if shutdownArmed && sawBusy && busyAgents.isEmpty && countdown == nil { startCountdown() }
+    /// Timer, wake, the countdown deadline: read the system, let the blocks decide, run, draw.
+    @objc private func tick() {
+        readSleep()
+        busyAgents = shutdown == .off ? [] : AgentActivity.busySessions(now: Date())
+        send(.tick(busy: !busyAgents.isEmpty, now: Date()))
+        render()
+    }
 
+    /// Draws state only: no pmset writes, no transitions. Safe from menuWillOpen.
+    private func render() {
         let idle = IdleSleepAssertion.isHeld
-        let manual = awake && !agentsHold
+        let manual = owners.contains(.manual)
         let button = statusItem?.button
-        button?.image = Icons.image(lidAwake: awake, idleAwake: idle, shutdownArmed: shutdownArmed)
+        button?.image = Icons.image(lidAwake: awake, idleAwake: idle, shutdownArmed: shutdown != .off)
         var lines = [awake ? "Крышка закрыта — ноут НЕ засыпает" : "Крышка закрыта — ноут засыпает"]
         if idle { lines.append("Бездействие — НЕ засыпает") }
-        if shutdownArmed { lines.append(armedText) }
+        if shutdown != .off { lines.append(armedText) }
         button?.toolTip = lines.joined(separator: "\n")
-        statusLine.title = shutdownArmed ? "Сейчас: " + armedText
+        statusLine.title = shutdown != .off ? "Сейчас: " + armedText
             : awake || idle ? "Сейчас: не засыпает" : "Сейчас: засыпает как обычно"
         toggleItem.state = manual ? .on : .off
         idleItem.state = idle ? .on : .off
-        agentsItem.state = shutdownArmed ? .on : .off
-        agentsItem.toolTip = agentsError
+        agentsItem.state = shutdown != .off ? .on : .off
+        errorLine.isHidden = backgroundError == nil
+        errorLine.isEnabled = backgroundError.map { if case .notPermitted = $0 { return true } else { return false } } ?? false
+        errorLine.title = backgroundError.map(Self.errorText) ?? ""
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
     private var armedText: String {
-        if countdown != nil { return "агенты закончили — выключаюсь" }
-        if !busyAgents.isEmpty { return "выключусь после агентов: " + AgentActivity.summary(busyAgents) }
-        return "выключусь, когда агент начнёт и закончит ход"
+        switch shutdown {
+        case .off, .waiting: return "выключусь, когда агент начнёт и закончит ход"
+        case .busy: return "выключусь после агентов: " + AgentActivity.summary(busyAgents)
+        case .quiet(let until):
+            return "агенты затихли — через \(Self.secondsLeft(until)) с спрошу про выключение"
+        case .countdown: return "агенты закончили — выключаюсь"
+        case .shuttingDown: return "выключаюсь…"
+        }
     }
 
-    /// While armed and agents are busy (or the countdown runs), holds disablesleep so a closed lid doesn't sleep first.
-    /// Disarmed: releases it and, lid closed, sleeps. Never touches disablesleep the user set by hand.
-    private func applyAgentsHold() {
-        let needHold = shutdownArmed && (!busyAgents.isEmpty || countdown != nil)
-        if needHold && !awake {
-            switch PowerManagement.setSleepDisabled(true) {
-            case .success:
-                agentsHold = true
-                awake = true
-                agentsError = nil
-            case .failure(let error):
-                agentsError = "pmset: \(error)" // no alert: this runs every 10 s
+    private static func secondsLeft(_ date: Date) -> Int { max(0, Int(date.timeIntervalSinceNow.rounded(.up))) }
+
+    /// Runs one event through `AgentShutdown` and carries out what it decided.
+    private func send(_ event: AgentShutdown.Event) {
+        let (state, effects) = AgentShutdown.reduce(shutdown, event)
+        shutdown = state
+        applyAgentsHold() // before the effects: sleepIfLidClosed needs disablesleep already released
+        for effect in effects {
+            switch effect {
+            case .shutdownGraceful: Shutdown.graceful()
+            case .shutdownForce: root(Root.run(.shutdownNow), interactive: false)
+            case .sleepIfLidClosed: if !awake && Clamshell.isClosed { Clamshell.sleepNow() }
             }
-        } else if agentsHold && !needHold {
-            guard case .success = PowerManagement.setSleepDisabled(false) else { return }
-            agentsHold = false
-            awake = false
-            if Clamshell.isClosed { Clamshell.sleepNow() }
         }
+        syncCountdownWindow()
+    }
+
+    /// Agents own disablesleep exactly while `AgentShutdown` holds sleep.
+    private func applyAgentsHold() {
+        var wish = owners
+        if shutdown.holdsSleep { wish.insert(.agents) } else { wish.remove(.agents) }
+        if wish != owners { setOwners(wish, interactive: false) }
     }
 
     // MARK: Shutdown countdown
 
-    /// Non-modal, so the 10 s refresh keeps running and a new agent turn can still cancel it.
-    private func startCountdown() {
-        let alert = NSAlert()
-        alert.messageText = "Агенты закончили — выключаю Mac"
-        alert.addButton(withTitle: "Отмена")
-        alert.buttons[0].target = self
-        alert.buttons[0].action = #selector(cancelShutdownClicked)
-        let deadline = Date().addingTimeInterval(Self.countdownSeconds)
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tickCountdown() }
-        RunLoop.main.add(timer, forMode: .common)
-        countdown = (timer, alert, deadline)
-        tickCountdown()
-        NSApp.activate(ignoringOtherApps: true)
-        alert.window.level = .floating
-        alert.window.center()
-        alert.window.makeKeyAndOrderFront(nil)
-    }
-
-    private func tickCountdown() {
-        guard let countdown else { return }
-        let left = Int(countdown.deadline.timeIntervalSinceNow.rounded(.up))
-        guard left <= 0 else {
-            countdown.alert.informativeText = "Выключение через \(left) с. Новый ход агента тоже отменит."
+    /// Non-modal, so the 10 s tick keeps running and a new agent turn can still cancel it.
+    private func syncCountdownWindow() {
+        guard case .countdown(let deadline) = shutdown else {
+            countdownWindow?.timer.invalidate()
+            countdownWindow?.alert.window.orderOut(nil)
+            countdownWindow = nil
             return
         }
-        countdown.timer.invalidate()
-        countdown.alert.window.orderOut(nil)
-        self.countdown = nil
-        shutdownArmed = false
-        Shutdown.graceful()
-        // Still running a minute later = some app refused; then force.
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.forceAfter) { [weak self] in
-            if case .failure(let error) = Shutdown.force() { self?.present(error) }
+        if countdownWindow == nil {
+            let alert = NSAlert()
+            alert.messageText = "Агенты закончили — выключаю Mac"
+            alert.addButton(withTitle: "Отмена")
+            alert.buttons[0].target = self
+            alert.buttons[0].action = #selector(cancelShutdownClicked)
+            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.countdownTick() }
+            RunLoop.main.add(timer, forMode: .common)
+            countdownWindow = (timer, alert)
+            NSApp.activate(ignoringOtherApps: true)
+            alert.window.level = .floating
+            alert.window.center()
+            alert.window.makeKeyAndOrderFront(nil)
         }
+        countdownWindow?.alert.informativeText = "Выключение через \(Self.secondsLeft(deadline)) с. Новый ход агента тоже отменит."
+    }
+
+    /// Every second while the window shows; at the deadline a full refresh lets `AgentShutdown` move on.
+    private func countdownTick() {
+        if case .countdown(let deadline) = shutdown, Date() >= deadline { tick() } else { syncCountdownWindow() }
     }
 
     @objc private func cancelShutdownClicked() {
-        shutdownArmed = false
-        cancelCountdown()
-        refresh()
-    }
-
-    private func cancelCountdown() {
-        guard let countdown else { return }
-        countdown.timer.invalidate()
-        countdown.alert.window.orderOut(nil)
-        self.countdown = nil
+        readSleep()
+        send(.disarm)
+        render()
     }
 
     private func refreshLimits() {
+        let now = Date()
         for provider in addedProviders {
-            if let next = nextLimitsFetch[provider.id], next > Date() { continue }
-            nextLimitsFetch[provider.id] = Date().addingTimeInterval(Self.limitsMinInterval)
+            let cache = limits[provider.id] ?? LimitsCache()
+            guard cache.shouldFetch(now) else { continue }
+            limits[provider.id] = cache.started(now)
             Task { @MainActor in
                 let result = await provider.fetch()
-                switch result {
-                case .success(let usage):
-                    limitPlans[provider.id] = usage.plan
-                    limitsHaveData.insert(provider.id)
-                case .failure(.rateLimited(let until)):
-                    nextLimitsFetch[provider.id] = until
-                    // Keep showing the last good numbers; they are at most a few minutes old.
-                    if limitsHaveData.contains(provider.id) { return }
-                case .failure:
-                    limitsHaveData.remove(provider.id)
-                }
-                limitRows[provider.id] = UsageLimits.rows(result, login: provider.login)
+                // Unchecked while the request was in flight: drop the answer.
+                guard addedProviders.contains(where: { $0.id == provider.id }), let current = limits[provider.id] else { return }
+                limits[provider.id] = current.apply(result, login: provider.login)
                 rebuildLimits()
             }
         }
@@ -978,14 +1139,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let added = addedProviders
         for provider in added {
             let header = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-            let plan = limitPlans[provider.id].map { " · \($0)" } ?? ""
+            let plan = limits[provider.id]?.plan.map { " · \($0)" } ?? ""
             header.attributedTitle = NSAttributedString(
                 string: (provider.name + plan).uppercased(),
                 attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.secondaryLabelColor]
             )
             header.isEnabled = false
             limitItems.append(header)
-            for limit in limitRows[provider.id] ?? [.init(title: "…")] {
+            for limit in limits[provider.id]?.rows ?? [.init(title: "…")] {
                 let row = NSMenuItem(title: limit.title, action: #selector(openLogin(_:)), keyEquivalent: "")
                 row.target = self
                 row.representedObject = limit.login
@@ -1025,13 +1186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Keep registry order so the menu doesn't reshuffle.
         let updated = UsageLimits.providers.map(\.id).filter { wasAdded ? ids.contains($0) && $0 != id : ids.contains($0) || $0 == id }
         UserDefaults.standard.set(updated, forKey: Self.addedProvidersKey)
-        if wasAdded {
-            limitRows[id] = nil
-            limitPlans[id] = nil
-            limitsHaveData.remove(id)
-        } else {
-            nextLimitsFetch[id] = nil
-        }
+        limits[id] = nil
         rebuildLimits()
         if !wasAdded { refreshLimits() }
     }
@@ -1051,10 +1206,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Errors
 
-    /// `retry` runs after the rule is installed, so the click the user made still takes effect.
-    private func present(_ error: PowerManagement.SetError, retry: (() -> Void)? = nil) {
+    /// The one channel for root results. A click (`interactive`) gets a window — for missing rights «Разрешить…»
+    /// and then `retry`; a timer gets a menu line instead, never a modal.
+    @discardableResult
+    private func root(_ result: Result<Void, Root.Failure>, interactive: Bool, retry: (() -> Void)? = nil) -> Bool {
+        switch result {
+        case .success:
+            backgroundError = nil
+            return true
+        case .failure(let error):
+            if interactive { present(error, retry: retry) } else { backgroundError = error }
+            return false
+        }
+    }
+
+    private static func errorText(_ error: Root.Failure) -> String {
         switch error {
-        case .sudoNotConfigured:
+        case .notPermitted: return "Нет прав root — нажми, чтобы выдать"
+        case .failed(let details): return "Ошибка sudo: \(details)"
+        }
+    }
+
+    @objc private func errorLineClicked() {
+        present(.notPermitted) { [weak self] in
+            self?.backgroundError = nil
+            self?.render()
+        }
+    }
+
+    /// `retry` runs after the rule is installed, so the click the user made still takes effect.
+    private func present(_ error: Root.Failure, retry: (() -> Void)? = nil) {
+        switch error {
+        case .notPermitted:
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "Нужно разрешение один раз"
@@ -1065,7 +1248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert.addButton(withTitle: "Разрешить…")
             alert.addButton(withTitle: "Не сейчас")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
-            switch Privileges.install() {
+            switch Root.install() {
             case .success:
                 retry?()
             case .failure(.cancelled):
