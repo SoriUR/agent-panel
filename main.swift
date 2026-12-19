@@ -98,7 +98,7 @@ enum UsageLimits {
         let fetch: () async -> Result<Usage, Failure>
     }
 
-    // New providers go here; the menu lists them under "Список провайдеров" with checkmarks.
+    // New providers go here; the settings window lists them with checkboxes.
     static let providers = [
         // `claude` asks to /login when logged out and refreshes an expired token on start.
         Provider(id: "claude", name: "Claude", login: "claude", fetch: claude),
@@ -662,7 +662,7 @@ enum Shutdown {
 /// agent toggle is switched on and at every launch once installed, so a newer app brings its newer events and script.
 /// Only touches its own entries (backup first); entries from older versions stay valid, the arguments never change meaning.
 /// Entries of the hook's LidAwake-era path are rewritten in place to the new path, so no group shifts and Codex trust
-/// keys of other hooks stay where they are.
+/// keys of other hooks stay where they are. `uninstall` (Settings → «Удалить хуки») is the way back.
 enum AgentSetup {
     private static let home = FileManager.default.homeDirectoryForCurrentUser
     static let hookPath = home.appendingPathComponent(".local/bin/agent-panel-agent-hook").path
@@ -740,8 +740,7 @@ enum AgentSetup {
             "PermissionRequest": "permission_request", "PreToolUse": "pre_tool_use", "PostToolUse": "post_tool_use",
         ]
         var toml = (try? String(contentsOf: config, encoding: .utf8)) ?? ""
-        // Codex keys by the canonical path (/tmp → /private/tmp), so resolve symlinks the same way.
-        let keyPath = realpath(hooksFile.path, nil).map { defer { free($0) }; return String(cString: $0) } ?? hooksFile.path
+        let keyPath = canonicalPath(hooksFile)
         var changed = false
         for (event, label) in labels {
             for (groupIndex, group) in (hooks[event] as? [[String: Any]] ?? []).enumerated() {
@@ -759,6 +758,11 @@ enum AgentSetup {
         }
         if changed { try toml.write(to: config, atomically: true, encoding: .utf8) }
         return changed
+    }
+
+    /// Codex keys by the canonical path (/tmp → /private/tmp), so resolve symlinks the same way.
+    private static func canonicalPath(_ url: URL) -> String {
+        realpath(url.path, nil).map { defer { free($0) }; return String(cString: $0) } ?? url.path
     }
 
     /// sha256 of compact, key-sorted JSON of the normalized hook; timeout defaults to 600, session_end and interrupt to 1
@@ -853,15 +857,23 @@ enum AgentSetup {
         }
         guard changed else { return false }
         root["hooks"] = hooks
-        if FileManager.default.fileExists(atPath: url.path) {
-            let backup = url.appendingPathExtension("agent-panel-backup")
-            try? FileManager.default.removeItem(at: backup)
-            try FileManager.default.copyItem(at: url, to: backup)
-        }
+        try write(root, to: url)
+        return true
+    }
+
+    /// Backs the file up as `*.agent-panel-backup` (if there is one), then writes the JSON.
+    private static func write(_ root: [String: Any], to url: URL) throws {
+        try backUp(url)
         var data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         data.append(0x0A)
         try data.write(to: url, options: .atomic)
-        return true
+    }
+
+    private static func backUp(_ url: URL) throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let backup = url.appendingPathExtension("agent-panel-backup")
+        try? FileManager.default.removeItem(at: backup)
+        try FileManager.default.copyItem(at: url, to: backup)
     }
 
     /// One event's groups with our handlers switched to `"async": true` in place (entries from before 2026-12 ran
@@ -909,6 +921,157 @@ enum AgentSetup {
             result.append(group)
         }
         return found ? result : nil
+    }
+
+    // MARK: Removal
+
+    /// Same folder as `AgentActivity.stateDir`.
+    private static let stateDir = home.appendingPathComponent(".local/state/agent-panel").path
+    private static let claudeSettings = home.appendingPathComponent(".claude/settings.json")
+    private static let codexHooks = home.appendingPathComponent(".codex/hooks.json")
+    private static let codexConfig = home.appendingPathComponent(".codex/config.toml")
+
+    /// Agents whose settings hold at least one entry of ours, in display order. A file that can't be read counts as none.
+    static func installedIn() -> [String] {
+        [("Claude Code", claudeSettings), ("Codex", codexHooks)].compactMap { name, url in
+            guard let data = FileManager.default.contents(atPath: url.path),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  removingOurs(root) != nil else { return nil }
+            return name
+        }
+    }
+
+    /// The opposite of `run`: our entries out of both agents (backup first, foreign entries and other keys kept), our Codex
+    /// trust out of config.toml, the hook script and the marker folder deleted. Idempotent. Root rights are not touched.
+    /// After this `isInstalled` is false, so a launch doesn't bring the hooks back; switching either agent toggle on does.
+    static func uninstall() throws {
+        let fm = FileManager.default
+        if let root = try readObject(claudeSettings), let removal = removingOurs(root) {
+            try write(removal.root, to: claudeSettings)
+        }
+        if let root = try readObject(codexHooks), let removal = removingOurs(root) {
+            let keyPath = canonicalPath(codexHooks)
+            try write(removal.root, to: codexHooks)
+            if let toml = try? String(contentsOf: codexConfig, encoding: .utf8),
+               let updated = untrust(toml, keyPath: keyPath, removal: removal) {
+                try backUp(codexConfig)
+                try updated.write(to: codexConfig, atomically: true, encoding: .utf8)
+            }
+        }
+        for path in [hookPath, stateDir] where fm.fileExists(atPath: path) {
+            try fm.removeItem(atPath: path)
+        }
+    }
+
+    /// nil = no file (nothing to remove from); a file that isn't a JSON object is an error, like in `merge`.
+    private static func readObject(_ url: URL) throws -> [String: Any]? {
+        guard let data = FileManager.default.contents(atPath: url.path), !data.isEmpty else { return nil }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw NSError(domain: "AgentPanel", code: 2, userInfo: [NSLocalizedDescriptionKey: "\(url.path): не JSON-объект"])
+        }
+        return root
+    }
+
+    /// Where a handler sits in a hooks file: Codex keys its trust by this.
+    struct Position: Hashable {
+        let event: String
+        let group: Int
+        let handler: Int
+    }
+
+    /// A hooks file without our handlers, and what happened to every handler's position.
+    struct Removal {
+        let root: [String: Any]
+        let removed: Set<Position>
+        /// Foreign handlers that moved up because a handler or group of ours before them went away.
+        let moved: [Position: Position]
+    }
+
+    private static func isOurs(_ handler: [String: Any]) -> Bool {
+        guard let command = handler["command"] as? String else { return false }
+        return command.hasPrefix(hookPath + " ") || command.hasPrefix(legacyHookPath + " ")
+    }
+
+    /// Pure. Drops our handlers; a group or an event array left empty by that goes too, and so does `hooks` itself.
+    /// Everything else stays as it is. nil = no handler of ours.
+    static func removingOurs(_ root: [String: Any]) -> Removal? {
+        guard var hooks = root["hooks"] as? [String: Any] else { return nil }
+        var removed = Set<Position>()
+        var moved: [Position: Position] = [:]
+        for event in hooks.keys.sorted() {
+            guard let groups = hooks[event] as? [[String: Any]] else { continue }
+            var kept: [[String: Any]] = []
+            var touched = false
+            for (groupIndex, group) in groups.enumerated() {
+                guard let handlers = group["hooks"] as? [[String: Any]] else { kept.append(group); continue }
+                let foreign = handlers.enumerated().filter { !isOurs($0.element) }
+                for (handlerIndex, handler) in handlers.enumerated() where isOurs(handler) {
+                    removed.insert(Position(event: event, group: groupIndex, handler: handlerIndex))
+                }
+                if foreign.count < handlers.count { touched = true }
+                if foreign.isEmpty && !handlers.isEmpty { continue }
+                for (newIndex, (oldIndex, _)) in foreign.enumerated() {
+                    let from = Position(event: event, group: groupIndex, handler: oldIndex)
+                    let to = Position(event: event, group: kept.count, handler: newIndex)
+                    if from != to { moved[from] = to }
+                }
+                var group = group
+                group["hooks"] = foreign.map(\.element)
+                kept.append(group)
+            }
+            guard touched else { continue }
+            hooks[event] = kept.isEmpty ? nil : kept
+        }
+        guard !removed.isEmpty else { return nil }
+        var root = root
+        root["hooks"] = hooks.isEmpty ? nil : hooks
+        return Removal(root: root, removed: removed, moved: moved)
+    }
+
+    /// Pure, line-level like `setTrustedHash`. Drops the trust sections of our removed handlers and re-keys those of moved
+    /// foreign ones: the hash is of the handler itself, only the key holds its position, so a moved hook stays trusted.
+    /// A leftover section already sitting at a new key is dropped (TOML forbids a table twice). nil = nothing to change.
+    static func untrust(_ toml: String, keyPath: String, removal: Removal) -> String? {
+        func key(_ p: Position) -> String { "\(keyPath):\(codexLabel(p.event)):\(p.group):\(p.handler)" }
+        func header(_ key: String) -> String { "[hooks.state.\"\(key)\"]" }
+        let drop = Set(removal.removed.map(key))
+        let renames = Dictionary(uniqueKeysWithValues: removal.moved.map { (key($0.key), key($0.value)) })
+        let targets = Set(renames.values)
+
+        let lines = toml.components(separatedBy: "\n")
+        var out: [String] = []
+        var changed = false
+        var i = 0
+        while i < lines.count {
+            let line = lines[i].trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("[hooks.state.\""), line.hasSuffix("\"]") else { out.append(lines[i]); i += 1; continue }
+            let sectionKey = String(line.dropFirst("[hooks.state.\"".count).dropLast(2))
+            if let renamed = renames[sectionKey] {
+                out.append(header(renamed))
+                changed = true
+                i += 1
+            } else if drop.contains(sectionKey) || targets.contains(sectionKey) {
+                // The section runs to the next table; blank lines before it stay as separators.
+                var end = i + 1
+                while end < lines.count, !lines[end].trimmingCharacters(in: .whitespaces).hasPrefix("[") { end += 1 }
+                while end > i + 1, lines[end - 1].trimmingCharacters(in: .whitespaces).isEmpty { end -= 1 }
+                if out.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { out.removeLast() }
+                changed = true
+                i = end
+            } else {
+                out.append(lines[i])
+                i += 1
+            }
+        }
+        return changed ? out.joined(separator: "\n") : nil
+    }
+
+    /// "UserPromptSubmit" → "user_prompt_submit", Codex's name for the event in trust keys.
+    static func codexLabel(_ event: String) -> String {
+        event.reduce(into: "") { label, char in
+            if char.isUppercase && !label.isEmpty { label += "_" }
+            label += char.lowercased()
+        }
     }
 }
 
@@ -1132,6 +1295,162 @@ enum Icons {
     }
 }
 
+// MARK: - Settings window
+
+/// «Настройки…»: which providers' limits to show, the two app toggles, the agent hooks. A view only: draws `State`, reports
+/// clicks as `Action`, the app decides what they do. «Удалить хуки» is confirmed here, so `.removeHooks` means «agreed».
+final class SettingsWindow: NSObject {
+    struct Provider: Equatable {
+        let id: String
+        let name: String
+        var on: Bool
+    }
+
+    struct State: Equatable {
+        var providers: [Provider] = []
+        var agentStatus = false
+        var loginItem = false
+        /// Agents whose settings hold our hook entries.
+        var hooksIn: [String] = []
+    }
+
+    enum Action {
+        case toggleProvider(String)
+        case toggleAgentStatus
+        case toggleLoginItem
+        case removeHooks
+    }
+
+    static func hooksText(_ agents: [String]) -> String {
+        agents.isEmpty ? "Не установлены" : "Установлены: " + agents.joined(separator: ", ")
+    }
+
+    private let onAction: (Action) -> Void
+    private var window: NSWindow?
+    private var providerBoxes: [String: NSButton] = [:]
+    private var agentStatusBox: NSButton!
+    private var loginBox: NSButton!
+    private var hooksLabel: NSTextField!
+    private var removeButton: NSButton!
+
+    init(onAction: @escaping (Action) -> Void) {
+        self.onAction = onAction
+    }
+
+    var isVisible: Bool { window?.isVisible ?? false }
+
+    /// Brings the one window to the front; built on first use.
+    func show(_ state: State) {
+        let window = self.window ?? make(state)
+        let firstTime = self.window == nil
+        self.window = window
+        update(state)
+        NSApp.activate(ignoringOtherApps: true)
+        if firstTime { window.center() }
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func update(_ state: State) {
+        for provider in state.providers { providerBoxes[provider.id]?.state = provider.on ? .on : .off }
+        agentStatusBox?.state = state.agentStatus ? .on : .off
+        loginBox?.state = state.loginItem ? .on : .off
+        hooksLabel?.stringValue = Self.hooksText(state.hooksIn)
+        removeButton?.isEnabled = !state.hooksIn.isEmpty
+    }
+
+    private static let width: CGFloat = 340
+    private static let inset: CGFloat = 20
+
+    /// Same build as the countdown panel: one vertical stack of system controls.
+    private func make(_ state: State) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 10),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = "Настройки"
+        window.isReleasedWhenClosed = false
+
+        func header(_ text: String) -> NSTextField {
+            let label = NSTextField(labelWithString: text)
+            label.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+            return label
+        }
+        func checkbox(_ title: String, _ action: Selector) -> NSButton {
+            NSButton(checkboxWithTitle: title, target: self, action: action)
+        }
+        func separator() -> NSBox {
+            let box = NSBox()
+            box.boxType = .separator
+            return box
+        }
+
+        let providersHeader = header("Провайдеры лимитов")
+        let boxes = state.providers.map { provider -> NSButton in
+            let box = checkbox(provider.name, #selector(providerClicked(_:)))
+            box.identifier = NSUserInterfaceItemIdentifier(provider.id)
+            providerBoxes[provider.id] = box
+            return box
+        }
+        agentStatusBox = checkbox("Статус агентов в иконке", #selector(agentStatusClicked))
+        loginBox = checkbox("Запускать при входе", #selector(loginClicked))
+        let hooksHeader = header("Хуки агентов")
+        hooksLabel = NSTextField(wrappingLabelWithString: "")
+        hooksLabel.textColor = .secondaryLabelColor
+        removeButton = NSButton(title: "Удалить хуки", target: self, action: #selector(removeClicked))
+        let separators = [separator(), separator()]
+
+        let views: [NSView] = [providersHeader] + boxes
+            + [separators[0], agentStatusBox, loginBox, separators[1], hooksHeader, hooksLabel, removeButton]
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 18, left: Self.inset, bottom: 20, right: Self.inset)
+        stack.setCustomSpacing(8, after: providersHeader)
+        stack.setCustomSpacing(8, after: hooksHeader)
+        stack.setCustomSpacing(12, after: hooksLabel)
+        for view in [boxes.last ?? providersHeader, loginBox!] { stack.setCustomSpacing(14, after: view) }
+        for box in separators { stack.setCustomSpacing(14, after: box) }
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        window.contentView = content
+        content.addSubview(stack)
+        let inner = Self.width - 2 * Self.inset
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            stack.widthAnchor.constraint(equalToConstant: Self.width),
+            hooksLabel.widthAnchor.constraint(equalToConstant: inner),
+        ] + separators.map { $0.widthAnchor.constraint(equalToConstant: inner) })
+        hooksLabel.preferredMaxLayoutWidth = inner
+        window.layoutIfNeeded()
+        return window
+    }
+
+    @objc private func providerClicked(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        onAction(.toggleProvider(id))
+    }
+
+    @objc private func agentStatusClicked() { onAction(.toggleAgentStatus) }
+    @objc private func loginClicked() { onAction(.toggleLoginItem) }
+
+    @objc private func removeClicked() {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Удалить хуки Agent Panel из Claude Code и Codex?"
+        alert.informativeText = """
+        Статус агентов в иконке и выключение после агентов перестанут работать и будут выключены. \
+        Включишь любую из них снова — хуки поставятся заново.
+        """
+        alert.addButton(withTitle: "Удалить").hasDestructiveAction = true
+        alert.addButton(withTitle: "Отмена")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            if response == .alertFirstButtonReturn { self?.onAction(.removeHooks) }
+        }
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -1148,8 +1467,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let toggleItem = NSMenuItem(title: "Не засыпать при закрытой крышке", action: #selector(toggle), keyEquivalent: "")
     private let idleItem = NSMenuItem(title: "Не засыпать от бездействия (экран гаснет)", action: #selector(toggleIdle), keyEquivalent: "")
     private let agentsItem = NSMenuItem(title: "Выключить Mac, когда агенты закончат работу", action: #selector(toggleAgents), keyEquivalent: "")
-    private let agentStatusItem = NSMenuItem(title: "Статус агентов в иконке", action: #selector(toggleAgentStatus), keyEquivalent: "")
-    private let loginItem = NSMenuItem(title: "Запускать при входе", action: #selector(toggleLoginItem), keyEquivalent: "")
+    private let settingsItem = NSMenuItem(title: "Настройки…", action: #selector(openSettings), keyEquivalent: ",")
+    private lazy var settings = SettingsWindow { [weak self] action in self?.settingsAction(action) }
     private let limitsAnchor = NSMenuItem.separator()
     private var limitItems: [NSMenuItem] = []
     private var limits: [String: LimitsCache] = [:]
@@ -1229,19 +1548,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleItem.target = self
         idleItem.target = self
         agentsItem.target = self
-        agentStatusItem.target = self
-        loginItem.target = self
+        settingsItem.target = self
         menu.addItem(statusLine)
         errorLine.target = self
         menu.addItem(errorLine)
         menu.addItem(toggleItem)
         menu.addItem(idleItem)
         menu.addItem(agentsItem)
-        menu.addItem(agentStatusItem)
         menu.addItem(limitsAnchor)
         menu.addItem(.separator())
-        menu.addItem(loginItem)
-        menu.addItem(.separator())
+        menu.addItem(settingsItem)
         let quit = NSMenuItem(title: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         menu.addItem(quit)
@@ -1308,7 +1624,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// The dot only: no root rights needed, the shutdown mode stays as it is.
-    @objc private func toggleAgentStatus() {
+    private func toggleAgentStatus() {
         if agentStatusOn {
             agentStatusOn = false
         } else {
@@ -1339,7 +1655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func toggleLoginItem() {
+    private func toggleLoginItem() {
         let service = SMAppService.mainApp
         do {
             if service.status == .enabled {
@@ -1396,11 +1712,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleItem.state = manual ? .on : .off
         idleItem.state = idle ? .on : .off
         agentsItem.state = shutdown != .off ? .on : .off
-        agentStatusItem.state = agentStatusOn ? .on : .off
         errorLine.isHidden = backgroundError == nil
         errorLine.isEnabled = backgroundError.map { if case .notPermitted = $0 { return true } else { return false } } ?? false
         errorLine.title = backgroundError.map(Self.errorText) ?? ""
-        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        if settings.isVisible { settings.update(settingsState) }
     }
 
     private var armedText: String {
@@ -1436,6 +1751,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var wish = owners
         if shutdown.holdsSleep { wish.insert(.agents) } else { wish.remove(.agents) }
         if wish != owners { setOwners(wish, interactive: false) }
+    }
+
+    // MARK: Settings
+
+    @objc private func openSettings() {
+        settings.show(settingsState)
+    }
+
+    /// Reads the hooks files: only while the window shows.
+    private var settingsState: SettingsWindow.State {
+        let added = Set(addedProviders.map(\.id))
+        return SettingsWindow.State(
+            providers: UsageLimits.providers.map { .init(id: $0.id, name: $0.name, on: added.contains($0.id)) },
+            agentStatus: agentStatusOn,
+            loginItem: SMAppService.mainApp.status == .enabled,
+            hooksIn: AgentSetup.installedIn()
+        )
+    }
+
+    private func settingsAction(_ action: SettingsWindow.Action) {
+        switch action {
+        case .toggleProvider(let id): toggleProvider(id)
+        case .toggleAgentStatus: toggleAgentStatus()
+        case .toggleLoginItem: toggleLoginItem()
+        case .removeHooks: removeHooks()
+        }
+        render()
+    }
+
+    /// Both users of the hooks go off first, so nothing re-creates the marker folder; root rights stay.
+    /// `AgentSetup.isInstalled` is false afterwards: a launch leaves the hooks alone, either toggle puts them back.
+    private func removeHooks() {
+        readSleep()
+        send(.disarm)
+        agentStatusOn = false
+        markerWatcher = nil
+        agents = .init()
+        do {
+            try AgentSetup.uninstall()
+        } catch {
+            presentGeneric("Не удалось удалить хуки", error.localizedDescription)
+        }
+        tick()
     }
 
     // MARK: Shutdown countdown
@@ -1527,7 +1885,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Limits section: header + indented rows per added provider, then the provider checklist.
+    /// Limits section: header + indented rows per added provider. Which ones — the settings window.
     private func rebuildLimits() {
         limitItems.forEach(menu.removeItem)
         limitItems = []
@@ -1553,19 +1911,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 limitItems.append(row)
             }
         }
-
-        let pick = NSMenuItem(title: "Список провайдеров", action: nil, keyEquivalent: "")
-        let pickMenu = NSMenu()
-        pickMenu.autoenablesItems = false
-        for provider in UsageLimits.providers {
-            let item = NSMenuItem(title: provider.name, action: #selector(toggleProvider(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = provider.id
-            item.state = added.contains { $0.id == provider.id } ? .on : .off
-            pickMenu.addItem(item)
-        }
-        pick.submenu = pickMenu
-        limitItems.append(pick)
+        // No providers: no section, and no second separator next to the one above «Настройки…».
+        limitsAnchor.isHidden = added.isEmpty
 
         var index = menu.index(of: limitsAnchor)
         for item in limitItems {
@@ -1574,8 +1921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func toggleProvider(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
+    private func toggleProvider(_ id: String) {
         let ids = addedProviders.map(\.id)
         let wasAdded = ids.contains(id)
         // Keep registry order so the menu doesn't reshuffle.
