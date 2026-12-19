@@ -3,6 +3,186 @@ import CryptoKit
 import IOKit.pwr_mgt
 import ServiceManagement
 
+// MARK: - Strings
+
+/// Interface language, picked in Settings; Russian until the user changes it.
+enum Language: String, CaseIterable {
+    case ru, en
+
+    static let defaultsKey = "uiLanguage"
+
+    static var current: Language {
+        get { Language(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .ru }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey) }
+    }
+}
+
+/// Every interface string, in both languages. `L.t(.key, args…)` formats it for the current language;
+/// `%@` takes a string, `%d` an Int, in the same order in both tables.
+enum L {
+    enum Key: String, CaseIterable {
+        // Menu
+        case menuLid, menuIdle, menuShutdown, menuSettings, menuQuit
+        case nowPrefix, nowAwake, nowNormal
+        // Status icon tooltip
+        case tipLidAwake, tipLidSleeps, tipIdle, tipAgents, tipNoAgents
+        // Shutdown mode
+        case armedWaiting, armedBusy, armedQuiet, armedCountdown, armedShuttingDown
+        case countdownTitle, countdownText
+        // Agent summary
+        case agentsWaiting, subagents
+        // Usage limits
+        case limitsEmpty, limitsNotLoggedIn, limitsTokenExpired, limitsRateLimited, limitsError
+        // Settings window
+        case settingsTitle, providersHeader, agentStatus, launchAtLogin, languageHeader, languageRu, languageEn
+        case hooksHeader, hooksNone, hooksIn, removeHooks
+        case removeHooksTitle, removeHooksText, remove, cancel
+        // Root rights
+        case rootMissing, rootSudoError, rootTitle, rootText, rootAllow, rootNotNow, rootPrompt
+        // Errors
+        case failIdle, failIdleDetails, failAgents, failLoginItem, failRemoveHooks, failTerminal, failGrant, failCommand
+        case errNoHookScript, errNotJSON
+    }
+
+    static func t(_ key: Key, _ args: CVarArg...) -> String {
+        let format = table(Language.current)[key] ?? en[key] ?? key.rawValue
+        return args.isEmpty ? format : String(format: format, arguments: args)
+    }
+
+    static func table(_ language: Language) -> [Key: String] {
+        switch language {
+        case .ru: return ru
+        case .en: return en
+        }
+    }
+
+    // BEGIN ru table: the only place Cyrillic is allowed.
+    static let ru: [Key: String] = [
+        .menuLid: "Не засыпать при закрытой крышке",
+        .menuIdle: "Не засыпать от бездействия (экран гаснет)",
+        .menuShutdown: "Выключить Mac, когда агенты закончат работу",
+        .menuSettings: "Настройки…",
+        .menuQuit: "Выйти",
+        .nowPrefix: "Сейчас: %@",
+        .nowAwake: "не засыпает",
+        .nowNormal: "засыпает как обычно",
+        .tipLidAwake: "Крышка закрыта — ноут НЕ засыпает",
+        .tipLidSleeps: "Крышка закрыта — ноут засыпает",
+        .tipIdle: "Бездействие — НЕ засыпает",
+        .tipAgents: "Агенты: %@",
+        .tipNoAgents: "Агенты: никто не работает",
+        .armedWaiting: "выключусь, когда агент начнёт и закончит ход",
+        .armedBusy: "выключусь после агентов: %@",
+        .armedQuiet: "агенты затихли — через %d с спрошу про выключение",
+        .armedCountdown: "агенты закончили — выключаюсь",
+        .armedShuttingDown: "выключаюсь…",
+        .countdownTitle: "Агенты закончили — выключаю Mac",
+        .countdownText: "Выключение через %d с. Новый ход агента тоже отменит.",
+        .agentsWaiting: "ждут: %@",
+        .subagents: " (субагентов %d)",
+        .limitsEmpty: "лимитов нет в ответе",
+        .limitsNotLoggedIn: "не залогинен — войти…",
+        .limitsTokenExpired: "токен протух — войти…",
+        .limitsRateLimited: "сервер просит подождать, обновлю через %d мин",
+        .limitsError: "ошибка: %@",
+        .settingsTitle: "Настройки",
+        .providersHeader: "Провайдеры лимитов",
+        .agentStatus: "Статус агентов в иконке",
+        .launchAtLogin: "Запускать при входе",
+        .languageHeader: "Язык",
+        .languageRu: "Русский",
+        .languageEn: "English",
+        .hooksHeader: "Хуки агентов",
+        .hooksNone: "Не установлены",
+        .hooksIn: "Установлены: %@",
+        .removeHooks: "Удалить хуки",
+        .removeHooksTitle: "Удалить хуки Agent Panel из Claude Code и Codex?",
+        .removeHooksText: "Статус агентов в иконке и выключение после агентов перестанут работать и будут выключены. Включишь любую из них снова — хуки поставятся заново.",
+        .remove: "Удалить",
+        .cancel: "Отмена",
+        .rootMissing: "Нет прав root — нажми, чтобы выдать",
+        .rootSudoError: "Ошибка sudo: %@",
+        .rootTitle: "Нужно разрешение один раз",
+        .rootText: "Чтобы не засыпать с закрытой крышкой и выключать Mac, Agent Panel нужны права администратора. macOS попросит пароль от этого Mac — больше спрашивать не будет.",
+        .rootAllow: "Разрешить…",
+        .rootNotNow: "Не сейчас",
+        .rootPrompt: "Agent Panel нужно разрешение один раз, чтобы управлять сном и выключением.",
+        .failIdle: "Не удалось включить",
+        .failIdleDetails: "IOPMAssertionCreateWithName вернул ошибку",
+        .failAgents: "Не удалось подключить агентов",
+        .failLoginItem: "Не удалось изменить автозапуск",
+        .failRemoveHooks: "Не удалось удалить хуки",
+        .failTerminal: "Не удалось открыть Терминал",
+        .failGrant: "Не удалось выдать разрешение",
+        .failCommand: "Команда вернула ошибку",
+        .errNoHookScript: "в приложении нет agent-hook.sh",
+        .errNotJSON: "%@: не JSON-объект",
+    ]
+    // END ru table
+
+    static let en: [Key: String] = [
+        .menuLid: "Keep awake with lid closed",
+        .menuIdle: "Keep awake when idle (display sleeps)",
+        .menuShutdown: "Shut down Mac when agents finish",
+        .menuSettings: "Settings…",
+        .menuQuit: "Quit",
+        .nowPrefix: "Now: %@",
+        .nowAwake: "staying awake",
+        .nowNormal: "sleeping as usual",
+        .tipLidAwake: "Lid closed — Mac stays awake",
+        .tipLidSleeps: "Lid closed — Mac sleeps",
+        .tipIdle: "Idle — Mac stays awake",
+        .tipAgents: "Agents: %@",
+        .tipNoAgents: "Agents: none working",
+        .armedWaiting: "will shut down once an agent starts and finishes a turn",
+        .armedBusy: "will shut down after agents: %@",
+        .armedQuiet: "agents are quiet — asking to shut down in %d s",
+        .armedCountdown: "agents finished — shutting down",
+        .armedShuttingDown: "shutting down…",
+        .countdownTitle: "Agents finished — shutting down Mac",
+        .countdownText: "Shutting down in %d s. A new agent turn cancels it too.",
+        .agentsWaiting: "waiting: %@",
+        .subagents: " (subagents: %d)",
+        .limitsEmpty: "no limits in the response",
+        .limitsNotLoggedIn: "not logged in — log in…",
+        .limitsTokenExpired: "token expired — log in…",
+        .limitsRateLimited: "server asked to wait, retrying in %d min",
+        .limitsError: "error: %@",
+        .settingsTitle: "Settings",
+        .providersHeader: "Usage limits",
+        .agentStatus: "Agent status in icon",
+        .launchAtLogin: "Launch at login",
+        .languageHeader: "Language",
+        .languageRu: "Russian",
+        .languageEn: "English",
+        .hooksHeader: "Agent hooks",
+        .hooksNone: "Not installed",
+        .hooksIn: "Installed: %@",
+        .removeHooks: "Remove hooks",
+        .removeHooksTitle: "Remove Agent Panel hooks from Claude Code and Codex?",
+        .removeHooksText: "Agent status in the icon and shutdown after agents will stop working and be turned off. Turn either one back on to reinstall the hooks.",
+        .remove: "Remove",
+        .cancel: "Cancel",
+        .rootMissing: "No root rights — click to grant",
+        .rootSudoError: "sudo error: %@",
+        .rootTitle: "Permission needed once",
+        .rootText: "To keep the Mac awake with the lid closed and to shut it down, Agent Panel needs administrator rights. macOS will ask for this Mac's password — just this once.",
+        .rootAllow: "Allow…",
+        .rootNotNow: "Not Now",
+        .rootPrompt: "Agent Panel needs permission once to manage sleep and shutdown.",
+        .failIdle: "Couldn't turn it on",
+        .failIdleDetails: "IOPMAssertionCreateWithName returned an error",
+        .failAgents: "Couldn't set up agent hooks",
+        .failLoginItem: "Couldn't change launch at login",
+        .failRemoveHooks: "Couldn't remove hooks",
+        .failTerminal: "Couldn't open Terminal",
+        .failGrant: "Couldn't grant permission",
+        .failCommand: "Command failed",
+        .errNoHookScript: "agent-hook.sh is missing from the app",
+        .errNotJSON: "%@: not a JSON object",
+    ]
+}
+
 // MARK: - pmset
 
 enum PowerManagement {
@@ -72,7 +252,7 @@ enum IdleSleepAssertion {
             let status = IOPMAssertionCreateWithName(
                 kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                "Agent Panel: не засыпать" as CFString,
+                "Agent Panel: prevent idle sleep" as CFString,
                 &newID
             )
             guard status == kIOReturnSuccess else { return false }
@@ -247,18 +427,18 @@ enum UsageLimits {
     static func rows(_ result: Result<Usage, Failure>, login: String) -> [Row] {
         switch result {
         case .success(let usage) where usage.windows.isEmpty:
-            return [Row(title: "лимитов нет в ответе")]
+            return [Row(title: L.t(.limitsEmpty))]
         case .success(let usage):
             return usage.windows.map { Row(title: $0.label, window: $0) }
         case .failure(.notLoggedIn):
-            return [Row(title: "не залогинен — войти…", login: login)]
+            return [Row(title: L.t(.limitsNotLoggedIn), login: login)]
         case .failure(.tokenExpired):
-            return [Row(title: "токен протух — войти…", login: login)]
+            return [Row(title: L.t(.limitsTokenExpired), login: login)]
         case .failure(.rateLimited(let until)):
             let minutes = max(1, Int((until.timeIntervalSinceNow / 60).rounded(.up)))
-            return [Row(title: "сервер просит подождать, обновлю через \(minutes) мин")]
+            return [Row(title: L.t(.limitsRateLimited, minutes))]
         case .failure(.other(let details)):
-            return [Row(title: "ошибка: \(details)")]
+            return [Row(title: L.t(.limitsError, details))]
         }
     }
 
@@ -283,10 +463,14 @@ struct LimitsCache {
     /// Menu opens reuse the last answer instead of hammering the endpoint.
     static let minInterval: TimeInterval = 60
 
-    var rows: [UsageLimits.Row]? = nil
+    /// The answer the menu shows; rows are built from it on every redraw, so they follow the interface language.
+    var shown: Result<UsageLimits.Usage, UsageLimits.Failure>? = nil
+    var login = ""
     var plan: String? = nil
     var nextFetch: Date = .distantPast
     var hasData = false
+
+    var rows: [UsageLimits.Row]? { shown.map { UsageLimits.rows($0, login: login) } }
 
     func shouldFetch(_ now: Date) -> Bool { now >= nextFetch }
 
@@ -309,7 +493,8 @@ struct LimitsCache {
         case .failure:
             next.hasData = false
         }
-        next.rows = UsageLimits.rows(result, login: login)
+        next.shown = result
+        next.login = login
         return next
     }
 }
@@ -416,9 +601,9 @@ enum AgentActivity {
 
         var dot: Dot { !waiting.isEmpty ? .waiting : !busy.isEmpty ? .working : .none }
 
-        /// "Claude 2 (субагентов 3), Codex 1 · ждут: Claude 1"
+        /// "Claude 2 (subagents: 3), Codex 1 · waiting: Claude 1"
         var summary: String {
-            let parts = [AgentActivity.summary(busy), waiting.isEmpty ? "" : "ждут: " + AgentActivity.summary(waiting)]
+            let parts = [AgentActivity.summary(busy), waiting.isEmpty ? "" : L.t(.agentsWaiting, AgentActivity.summary(waiting))]
             return parts.filter { !$0.isEmpty }.joined(separator: " · ")
         }
     }
@@ -479,14 +664,14 @@ enum AgentActivity {
         }
     }
 
-    /// "Claude 2 (субагентов 3), Codex 1"
+    /// "Claude 2 (subagents: 3), Codex 1"
     static func summary(_ sessions: [Session]) -> String {
         let names = ["claude": "Claude", "codex": "Codex"]
         return Dictionary(grouping: sessions, by: \.agent)
             .sorted { $0.key < $1.key }
             .map { agent, list in
                 let subagents = list.reduce(0) { $0 + $1.subagents }
-                return "\(names[agent] ?? agent) \(list.count)" + (subagents > 0 ? " (субагентов \(subagents))" : "")
+                return "\(names[agent] ?? agent) \(list.count)" + (subagents > 0 ? L.t(.subagents, subagents) : "")
             }
             .joined(separator: ", ")
     }
@@ -537,7 +722,7 @@ final class MarkerWatcher {
 /// Who wants `disablesleep` on. One rule: it is on exactly while the set of owners is not empty.
 enum SleepOwner {
     enum Owner: String {
-        /// The «Не засыпать при закрытой крышке» checkbox.
+        /// The «Keep awake with lid closed» menu item.
         case manual
         /// `AgentShutdown` holding sleep until the shutdown.
         case agents
@@ -560,13 +745,13 @@ enum SleepOwner {
 
 // MARK: - AgentShutdown
 
-/// «Выключить Mac, когда агенты закончат»: a pure state machine. The app feeds it events and runs the effects.
+/// «Shut down Mac when agents finish»: a pure state machine. The app feeds it events and runs the effects.
 /// Never persisted: a stale «on» must not power the Mac off some other day.
 ///
 ///   off ──arm──► waiting ──busy──► busy ──quiet──► quiet(60 s, no window) ──► countdown(60 s, window) ──► shuttingDown
 ///                                   ▲                     │                        │                     │ forceAt
 ///                                   └──── busy again ─────┴────────────────────────┘                     ▼ shutdownForce
-///   disarm / «Отмена» from anywhere ──► off (+ sleepIfLidClosed if sleep was held)
+///   disarm / «Cancel» from anywhere ──► off (+ sleepIfLidClosed if sleep was held)
 enum AgentShutdown {
     /// All agents quiet this long before the countdown window shows: a new turn may still be on its way.
     static let quietSeconds: TimeInterval = 60
@@ -595,7 +780,7 @@ enum AgentShutdown {
 
     enum Event {
         case arm
-        /// Unchecked in the menu or «Отмена» in the countdown window.
+        /// Unchecked in the menu or «Cancel» in the countdown window.
         case disarm
         case tick(busy: Bool, now: Date)
     }
@@ -662,7 +847,7 @@ enum Shutdown {
 /// agent toggle is switched on and at every launch once installed, so a newer app brings its newer events and script.
 /// Only touches its own entries (backup first); entries from older versions stay valid, the arguments never change meaning.
 /// Entries of the hook's LidAwake-era path are rewritten in place to the new path, so no group shifts and Codex trust
-/// keys of other hooks stay where they are. `uninstall` (Settings → «Удалить хуки») is the way back.
+/// keys of other hooks stay where they are. `uninstall` (Settings → «Remove hooks») is the way back.
 enum AgentSetup {
     private static let home = FileManager.default.homeDirectoryForCurrentUser
     static let hookPath = home.appendingPathComponent(".local/bin/agent-panel-agent-hook").path
@@ -804,7 +989,7 @@ enum AgentSetup {
     /// Copies the bundled script when it differs, so app updates ship hook fixes too.
     private static func installHook() throws -> Bool {
         guard let source = Bundle.main.url(forResource: "agent-hook", withExtension: "sh") else {
-            throw NSError(domain: "AgentPanel", code: 1, userInfo: [NSLocalizedDescriptionKey: "в приложении нет agent-hook.sh"])
+            throw NSError(domain: "AgentPanel", code: 1, userInfo: [NSLocalizedDescriptionKey: L.t(.errNoHookScript)])
         }
         let data = try Data(contentsOf: source)
         if FileManager.default.contents(atPath: hookPath) == data { return false }
@@ -824,7 +1009,7 @@ enum AgentSetup {
         var root: [String: Any] = [:]
         if let data = FileManager.default.contents(atPath: url.path), !data.isEmpty {
             guard let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw NSError(domain: "AgentPanel", code: 2, userInfo: [NSLocalizedDescriptionKey: "\(url.path): не JSON-объект"])
+                throw NSError(domain: "AgentPanel", code: 2, userInfo: [NSLocalizedDescriptionKey: L.t(.errNotJSON, url.path)])
             }
             root = parsed
         }
@@ -967,7 +1152,7 @@ enum AgentSetup {
     private static func readObject(_ url: URL) throws -> [String: Any]? {
         guard let data = FileManager.default.contents(atPath: url.path), !data.isEmpty else { return nil }
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw NSError(domain: "AgentPanel", code: 2, userInfo: [NSLocalizedDescriptionKey: "\(url.path): не JSON-объект"])
+            throw NSError(domain: "AgentPanel", code: 2, userInfo: [NSLocalizedDescriptionKey: L.t(.errNotJSON, url.path)])
         }
         return root
     }
@@ -1140,7 +1325,8 @@ enum Root {
             return .failure(.failed(error.localizedDescription))
         }
         let shell = "/usr/sbin/visudo -cf '\(temp.path)' && /usr/bin/install -m 440 -o root -g wheel '\(temp.path)' \(target) && /bin/rm -f \(legacyTarget)"
-        let source = "do shell script \"\(shell)\" with prompt \"Agent Panel нужно разрешение один раз, чтобы управлять сном и выключением.\" with administrator privileges"
+        let prompt = L.t(.rootPrompt).replacingOccurrences(of: "\"", with: "'")
+        let source = "do shell script \"\(shell)\" with prompt \"\(prompt)\" with administrator privileges"
         var error: NSDictionary?
         NSAppleScript(source: source)?.executeAndReturnError(&error)
         try? FileManager.default.removeItem(at: temp)
@@ -1297,8 +1483,9 @@ enum Icons {
 
 // MARK: - Settings window
 
-/// «Настройки…»: which providers' limits to show, the two app toggles, the agent hooks. A view only: draws `State`, reports
-/// clicks as `Action`, the app decides what they do. «Удалить хуки» is confirmed here, so `.removeHooks` means «agreed».
+/// «Settings…»: which providers' limits to show, the two app toggles, the language, the agent hooks. A view only: draws
+/// `State`, reports clicks as `Action`, the app decides what they do. «Remove hooks» is confirmed here, so `.removeHooks`
+/// means «agreed». Every text is set in `update`, so a language switch redraws the open window.
 final class SettingsWindow: NSObject {
     struct Provider: Equatable {
         let id: String
@@ -1310,6 +1497,7 @@ final class SettingsWindow: NSObject {
         var providers: [Provider] = []
         var agentStatus = false
         var loginItem = false
+        var language: Language = .ru
         /// Agents whose settings hold our hook entries.
         var hooksIn: [String] = []
     }
@@ -1318,11 +1506,12 @@ final class SettingsWindow: NSObject {
         case toggleProvider(String)
         case toggleAgentStatus
         case toggleLoginItem
+        case setLanguage(Language)
         case removeHooks
     }
 
     static func hooksText(_ agents: [String]) -> String {
-        agents.isEmpty ? "Не установлены" : "Установлены: " + agents.joined(separator: ", ")
+        agents.isEmpty ? L.t(.hooksNone) : L.t(.hooksIn, agents.joined(separator: ", "))
     }
 
     private let onAction: (Action) -> Void
@@ -1330,6 +1519,10 @@ final class SettingsWindow: NSObject {
     private var providerBoxes: [String: NSButton] = [:]
     private var agentStatusBox: NSButton!
     private var loginBox: NSButton!
+    private var providersHeader: NSTextField!
+    private var languageHeader: NSTextField!
+    private var languagePopup: NSPopUpButton!
+    private var hooksHeader: NSTextField!
     private var hooksLabel: NSTextField!
     private var removeButton: NSButton!
 
@@ -1351,11 +1544,24 @@ final class SettingsWindow: NSObject {
     }
 
     func update(_ state: State) {
+        guard let window else { return }
+        window.title = L.t(.settingsTitle)
+        providersHeader.stringValue = L.t(.providersHeader)
         for provider in state.providers { providerBoxes[provider.id]?.state = provider.on ? .on : .off }
-        agentStatusBox?.state = state.agentStatus ? .on : .off
-        loginBox?.state = state.loginItem ? .on : .off
-        hooksLabel?.stringValue = Self.hooksText(state.hooksIn)
-        removeButton?.isEnabled = !state.hooksIn.isEmpty
+        agentStatusBox.title = L.t(.agentStatus)
+        agentStatusBox.state = state.agentStatus ? .on : .off
+        loginBox.title = L.t(.launchAtLogin)
+        loginBox.state = state.loginItem ? .on : .off
+        languageHeader.stringValue = L.t(.languageHeader)
+        for (item, language) in zip(languagePopup.itemArray, Language.allCases) {
+            item.title = L.t(language == .ru ? .languageRu : .languageEn)
+        }
+        languagePopup.selectItem(at: Language.allCases.firstIndex(of: state.language) ?? 0)
+        hooksHeader.stringValue = L.t(.hooksHeader)
+        hooksLabel.stringValue = Self.hooksText(state.hooksIn)
+        removeButton.title = L.t(.removeHooks)
+        removeButton.isEnabled = !state.hooksIn.isEmpty
+        window.layoutIfNeeded()
     }
 
     private static let width: CGFloat = 340
@@ -1365,7 +1571,6 @@ final class SettingsWindow: NSObject {
     private func make(_ state: State) -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 10),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "Настройки"
         window.isReleasedWhenClosed = false
 
         func header(_ text: String) -> NSTextField {
@@ -1382,23 +1587,29 @@ final class SettingsWindow: NSObject {
             return box
         }
 
-        let providersHeader = header("Провайдеры лимитов")
+        providersHeader = header("")
         let boxes = state.providers.map { provider -> NSButton in
             let box = checkbox(provider.name, #selector(providerClicked(_:)))
             box.identifier = NSUserInterfaceItemIdentifier(provider.id)
             providerBoxes[provider.id] = box
             return box
         }
-        agentStatusBox = checkbox("Статус агентов в иконке", #selector(agentStatusClicked))
-        loginBox = checkbox("Запускать при входе", #selector(loginClicked))
-        let hooksHeader = header("Хуки агентов")
+        agentStatusBox = checkbox("", #selector(agentStatusClicked))
+        loginBox = checkbox("", #selector(loginClicked))
+        languageHeader = header("")
+        languagePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        languagePopup.addItems(withTitles: Language.allCases.map(\.rawValue))
+        languagePopup.target = self
+        languagePopup.action = #selector(languageChosen)
+        hooksHeader = header("")
         hooksLabel = NSTextField(wrappingLabelWithString: "")
         hooksLabel.textColor = .secondaryLabelColor
-        removeButton = NSButton(title: "Удалить хуки", target: self, action: #selector(removeClicked))
-        let separators = [separator(), separator()]
+        removeButton = NSButton(title: "", target: self, action: #selector(removeClicked))
+        let separators = [separator(), separator(), separator()]
 
         let views: [NSView] = [providersHeader] + boxes
-            + [separators[0], agentStatusBox, loginBox, separators[1], hooksHeader, hooksLabel, removeButton]
+            + [separators[0], agentStatusBox, loginBox, separators[1], languageHeader, languagePopup, separators[2],
+               hooksHeader, hooksLabel, removeButton]
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -1406,8 +1617,9 @@ final class SettingsWindow: NSObject {
         stack.edgeInsets = NSEdgeInsets(top: 18, left: Self.inset, bottom: 20, right: Self.inset)
         stack.setCustomSpacing(8, after: providersHeader)
         stack.setCustomSpacing(8, after: hooksHeader)
+        stack.setCustomSpacing(8, after: languageHeader)
         stack.setCustomSpacing(12, after: hooksLabel)
-        for view in [boxes.last ?? providersHeader, loginBox!] { stack.setCustomSpacing(14, after: view) }
+        for view: NSView in [boxes.last ?? providersHeader!, loginBox!, languagePopup!] { stack.setCustomSpacing(14, after: view) }
         for box in separators { stack.setCustomSpacing(14, after: box) }
         stack.translatesAutoresizingMaskIntoConstraints = false
         let content = NSView()
@@ -1435,16 +1647,19 @@ final class SettingsWindow: NSObject {
     @objc private func agentStatusClicked() { onAction(.toggleAgentStatus) }
     @objc private func loginClicked() { onAction(.toggleLoginItem) }
 
+    @objc private func languageChosen() {
+        let index = languagePopup.indexOfSelectedItem
+        guard Language.allCases.indices.contains(index) else { return }
+        onAction(.setLanguage(Language.allCases[index]))
+    }
+
     @objc private func removeClicked() {
         guard let window else { return }
         let alert = NSAlert()
-        alert.messageText = "Удалить хуки Agent Panel из Claude Code и Codex?"
-        alert.informativeText = """
-        Статус агентов в иконке и выключение после агентов перестанут работать и будут выключены. \
-        Включишь любую из них снова — хуки поставятся заново.
-        """
-        alert.addButton(withTitle: "Удалить").hasDestructiveAction = true
-        alert.addButton(withTitle: "Отмена")
+        alert.messageText = L.t(.removeHooksTitle)
+        alert.informativeText = L.t(.removeHooksText)
+        alert.addButton(withTitle: L.t(.remove)).hasDestructiveAction = true
+        alert.addButton(withTitle: L.t(.cancel))
         alert.beginSheetModal(for: window) { [weak self] response in
             if response == .alertFirstButtonReturn { self?.onAction(.removeHooks) }
         }
@@ -1464,10 +1679,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Background root failures land here (no modal from a timer). `notPermitted` is clickable: asks for the rights.
     private let errorLine = NSMenuItem(title: "", action: #selector(errorLineClicked), keyEquivalent: "")
     private var backgroundError: Root.Failure?
-    private let toggleItem = NSMenuItem(title: "Не засыпать при закрытой крышке", action: #selector(toggle), keyEquivalent: "")
-    private let idleItem = NSMenuItem(title: "Не засыпать от бездействия (экран гаснет)", action: #selector(toggleIdle), keyEquivalent: "")
-    private let agentsItem = NSMenuItem(title: "Выключить Mac, когда агенты закончат работу", action: #selector(toggleAgents), keyEquivalent: "")
-    private let settingsItem = NSMenuItem(title: "Настройки…", action: #selector(openSettings), keyEquivalent: ",")
+    // Titles come from `applyMenuTitles`, again on every language switch.
+    private let toggleItem = NSMenuItem(title: "", action: #selector(toggle), keyEquivalent: "")
+    private let idleItem = NSMenuItem(title: "", action: #selector(toggleIdle), keyEquivalent: "")
+    private let agentsItem = NSMenuItem(title: "", action: #selector(toggleAgents), keyEquivalent: "")
+    private let settingsItem = NSMenuItem(title: "", action: #selector(openSettings), keyEquivalent: ",")
+    private let quitItem = NSMenuItem(title: "", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     private lazy var settings = SettingsWindow { [weak self] action in self?.settingsAction(action) }
     private let limitsAnchor = NSMenuItem.separator()
     private var limitItems: [NSMenuItem] = []
@@ -1481,9 +1698,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private var shutdown: AgentShutdown.State = .off
     /// Shown exactly while `shutdown` is `.countdown`.
-    private var countdownWindow: (timer: Timer, panel: NSPanel, label: NSTextField)?
+    private var countdownWindow: (timer: Timer, panel: NSPanel, title: NSTextField, label: NSTextField, cancel: NSButton)?
     private var agents = AgentActivity.Snapshot()
-    /// «Статус агентов в иконке». Hooks are needed while this or the shutdown mode is on.
+    /// «Agent status in icon». Hooks are needed while this or the shutdown mode is on.
     private static let agentStatusKey = "agentStatusInIcon"
     private var agentStatusOn: Bool {
         get { UserDefaults.standard.bool(forKey: Self.agentStatusKey) }
@@ -1558,9 +1775,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(limitsAnchor)
         menu.addItem(.separator())
         menu.addItem(settingsItem)
-        let quit = NSMenuItem(title: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        quit.target = NSApp
-        menu.addItem(quit)
+        quitItem.target = NSApp
+        menu.addItem(quitItem)
+        applyMenuTitles()
+    }
+
+    private func applyMenuTitles() {
+        toggleItem.title = L.t(.menuLid)
+        idleItem.title = L.t(.menuIdle)
+        agentsItem.title = L.t(.menuShutdown)
+        settingsItem.title = L.t(.menuSettings)
+        quitItem.title = L.t(.menuQuit)
+    }
+
+    /// Everything on screen is redrawn in the new language; nothing needs a restart.
+    private func setLanguage(_ language: Language) {
+        Language.current = language
+        applyMenuTitles()
+        rebuildLimits()
+        syncCountdownWindow()
     }
 
     // MARK: Actions
@@ -1606,7 +1839,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleIdle() {
         if !IdleSleepAssertion.set(!IdleSleepAssertion.isHeld) {
-            presentGeneric("Не удалось включить", "IOPMAssertionCreateWithName вернул ошибку")
+            presentGeneric(L.t(.failIdle), L.t(.failIdleDetails))
         }
         render()
     }
@@ -1650,7 +1883,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try AgentSetup.run()
             return true
         } catch {
-            presentGeneric("Не удалось подключить агентов", error.localizedDescription)
+            presentGeneric(L.t(.failAgents), error.localizedDescription)
             return false
         }
     }
@@ -1664,7 +1897,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try service.register()
             }
         } catch {
-            presentGeneric("Не удалось изменить автозапуск", error.localizedDescription)
+            presentGeneric(L.t(.failLoginItem), error.localizedDescription)
         }
         render()
     }
@@ -1702,13 +1935,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 appearance: button.effectiveAppearance
             )
         }
-        var lines = [awake ? "Крышка закрыта — ноут НЕ засыпает" : "Крышка закрыта — ноут засыпает"]
-        if idle { lines.append("Бездействие — НЕ засыпает") }
+        var lines = [awake ? L.t(.tipLidAwake) : L.t(.tipLidSleeps)]
+        if idle { lines.append(L.t(.tipIdle)) }
         if shutdown != .off { lines.append(armedText) }
-        if agentStatusOn { lines.append(agents.isBusy ? "Агенты: " + agents.summary : "Агенты: никто не работает") }
+        if agentStatusOn { lines.append(agents.isBusy ? L.t(.tipAgents, agents.summary) : L.t(.tipNoAgents)) }
         button?.toolTip = lines.joined(separator: "\n")
-        statusLine.title = shutdown != .off ? "Сейчас: " + armedText
-            : awake || idle ? "Сейчас: не засыпает" : "Сейчас: засыпает как обычно"
+        statusLine.title = L.t(.nowPrefix, shutdown != .off ? armedText : awake || idle ? L.t(.nowAwake) : L.t(.nowNormal))
         toggleItem.state = manual ? .on : .off
         idleItem.state = idle ? .on : .off
         agentsItem.state = shutdown != .off ? .on : .off
@@ -1720,12 +1952,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var armedText: String {
         switch shutdown {
-        case .off, .waiting: return "выключусь, когда агент начнёт и закончит ход"
-        case .busy: return "выключусь после агентов: " + agents.summary
-        case .quiet(let until):
-            return "агенты затихли — через \(Self.secondsLeft(until)) с спрошу про выключение"
-        case .countdown: return "агенты закончили — выключаюсь"
-        case .shuttingDown: return "выключаюсь…"
+        case .off, .waiting: return L.t(.armedWaiting)
+        case .busy: return L.t(.armedBusy, agents.summary)
+        case .quiet(let until): return L.t(.armedQuiet, Self.secondsLeft(until))
+        case .countdown: return L.t(.armedCountdown)
+        case .shuttingDown: return L.t(.armedShuttingDown)
         }
     }
 
@@ -1766,6 +1997,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             providers: UsageLimits.providers.map { .init(id: $0.id, name: $0.name, on: added.contains($0.id)) },
             agentStatus: agentStatusOn,
             loginItem: SMAppService.mainApp.status == .enabled,
+            language: Language.current,
             hooksIn: AgentSetup.installedIn()
         )
     }
@@ -1775,6 +2007,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .toggleProvider(let id): toggleProvider(id)
         case .toggleAgentStatus: toggleAgentStatus()
         case .toggleLoginItem: toggleLoginItem()
+        case .setLanguage(let language): setLanguage(language)
         case .removeHooks: removeHooks()
         }
         render()
@@ -1791,7 +2024,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             try AgentSetup.uninstall()
         } catch {
-            presentGeneric("Не удалось удалить хуки", error.localizedDescription)
+            presentGeneric(L.t(.failRemoveHooks), error.localizedDescription)
         }
         tick()
     }
@@ -1807,19 +2040,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if countdownWindow == nil {
-            let (panel, label) = makeCountdownPanel()
+            let (panel, title, label, cancel) = makeCountdownPanel()
             let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.countdownTick() }
             RunLoop.main.add(timer, forMode: .common)
-            countdownWindow = (timer, panel, label)
+            countdownWindow = (timer, panel, title, label, cancel)
             NSApp.activate(ignoringOtherApps: true)
             panel.center()
             panel.makeKeyAndOrderFront(nil)
         }
-        countdownWindow?.label.stringValue = "Выключение через \(Self.secondsLeft(deadline)) с. Новый ход агента тоже отменит."
+        countdownWindow?.title.stringValue = L.t(.countdownTitle)
+        countdownWindow?.label.stringValue = L.t(.countdownText, Self.secondsLeft(deadline))
+        countdownWindow?.cancel.title = L.t(.cancel)
     }
 
     /// Own small panel, not NSAlert: a non-modal NSAlert is never laid out and shows stray buttons and a cut text.
-    private func makeCountdownPanel() -> (NSPanel, NSTextField) {
+    private func makeCountdownPanel() -> (NSPanel, NSTextField, NSTextField, NSButton) {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 10),
                             styleMask: [.titled], backing: .buffered, defer: false)
         panel.title = "Agent Panel"
@@ -1827,11 +2062,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
 
-        let title = NSTextField(labelWithString: "Агенты закончили — выключаю Mac")
+        let title = NSTextField(labelWithString: L.t(.countdownTitle))
         title.font = .boldSystemFont(ofSize: NSFont.systemFontSize + 1)
         let label = NSTextField(wrappingLabelWithString: "")
         label.preferredMaxLayoutWidth = 340
-        let cancel = NSButton(title: "Отмена", target: self, action: #selector(cancelShutdownClicked))
+        let cancel = NSButton(title: L.t(.cancel), target: self, action: #selector(cancelShutdownClicked))
         cancel.keyEquivalent = "\r"
         cancel.bezelColor = .systemRed
 
@@ -1853,9 +2088,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             label.widthAnchor.constraint(equalToConstant: 340),
             cancel.widthAnchor.constraint(equalToConstant: 340),
         ])
-        label.stringValue = "Выключение через 60 с. Новый ход агента тоже отменит."
+        label.stringValue = L.t(.countdownText, Int(AgentShutdown.countdownSeconds))
         panel.layoutIfNeeded()
-        return (panel, label)
+        return (panel, title, label, cancel)
     }
 
     /// Every second while the window shows; at the deadline a full refresh lets `AgentShutdown` move on.
@@ -1911,7 +2146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 limitItems.append(row)
             }
         }
-        // No providers: no section, and no second separator next to the one above «Настройки…».
+        // No providers: no section, and no second separator next to the one above «Settings…».
         limitsAnchor.isHidden = added.isEmpty
 
         var index = menu.index(of: limitsAnchor)
@@ -1941,13 +2176,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
             NSWorkspace.shared.open(script)
         } catch {
-            presentGeneric("Не удалось открыть Терминал", error.localizedDescription)
+            presentGeneric(L.t(.failTerminal), error.localizedDescription)
         }
     }
 
     // MARK: Errors
 
-    /// The one channel for root results. A click (`interactive`) gets a window — for missing rights «Разрешить…»
+    /// The one channel for root results. A click (`interactive`) gets a window — for missing rights «Allow…»
     /// and then `retry`; a timer gets a menu line instead, never a modal.
     @discardableResult
     private func root(_ result: Result<Void, Root.Failure>, interactive: Bool, retry: (() -> Void)? = nil) -> Bool {
@@ -1963,8 +2198,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private static func errorText(_ error: Root.Failure) -> String {
         switch error {
-        case .notPermitted: return "Нет прав root — нажми, чтобы выдать"
-        case .failed(let details): return "Ошибка sudo: \(details)"
+        case .notPermitted: return L.t(.rootMissing)
+        case .failed(let details): return L.t(.rootSudoError, details)
         }
     }
 
@@ -1981,13 +2216,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .notPermitted:
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
-            alert.messageText = "Нужно разрешение один раз"
-            alert.informativeText = """
-            Чтобы не засыпать с закрытой крышкой и выключать Mac, Agent Panel нужны права администратора. \
-            macOS попросит пароль от этого Mac — больше спрашивать не будет.
-            """
-            alert.addButton(withTitle: "Разрешить…")
-            alert.addButton(withTitle: "Не сейчас")
+            alert.messageText = L.t(.rootTitle)
+            alert.informativeText = L.t(.rootText)
+            alert.addButton(withTitle: L.t(.rootAllow))
+            alert.addButton(withTitle: L.t(.rootNotNow))
             guard alert.runModal() == .alertFirstButtonReturn else { return }
             switch Root.install() {
             case .success:
@@ -1995,10 +2227,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .failure(.cancelled):
                 break
             case .failure(.failed(let details)):
-                presentGeneric("Не удалось выдать разрешение", details)
+                presentGeneric(L.t(.failGrant), details)
             }
         case .failed(let details):
-            presentGeneric("Команда вернула ошибку", details)
+            presentGeneric(L.t(.failCommand), details)
         }
     }
 

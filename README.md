@@ -1,65 +1,54 @@
 # Agent Panel
 
-Иконка в меню-баре (раньше называлась LidAwake): «ноут не засыпает при закрытой крышке» (`pmset -a disablesleep`), лимиты Claude/Codex и «выключить Mac, когда агенты закончат».
+A macOS menu bar app for people running AI coding agents (Claude Code, Codex). It keeps the Mac awake with the lid closed, shows agent status and usage limits, and can shut the Mac down when the agents finish.
 
-- Клик по иконке — меню: три режима (крышка, бездействие, выключить после агентов), лимиты, «Настройки…» (⌘,), выход.
-- Окно «Настройки» (одно, повторное открытие выводит его вперёд): галочки провайдеров лимитов, «Статус агентов в иконке», «Запускать при входе», блок «Хуки агентов» — где стоят наши записи («Установлены: Claude Code, Codex» / «Не установлены») и кнопка «Удалить хуки».
-  - «Удалить хуки» (с подтверждением): из `~/.claude/settings.json` и `~/.codex/hooks.json` уходят только наши записи (перед правкой — `*.agent-panel-backup`), группы и события, опустевшие из-за этого, тоже; чужие хуки и прочие ключи остаются. Из `~/.codex/config.toml` уходит наше доверие (`hooks.state`), а доверие чужих хуков, сдвинувшихся вверх на место наших, переписывается на их новый номер — Codex их не переспросит. Удаляются `~/.local/bin/agent-panel-agent-hook` и `~/.local/state/agent-panel`; «Статус агентов в иконке» и режим выключения снимаются. Права root (`/etc/sudoers.d/agent-panel`) не трогаются.
-  - После удаления приложение само хуки не ставит, и при перезапуске тоже (ставит только если файл хука есть). Первое же включение «Статус агентов в иконке» или «Выключить Mac, когда агенты закончат» ставит всё заново — как в первый раз.
-  - Уже запущенные сессии агентов могут ещё помнить старые записи — они просто не найдут файл хука; перезапуск сессии это убирает.
-- Лимиты — Claude и ChatGPT/Codex в % по окнам (5ч / неделя), обновляются при открытии меню. Какие показывать — галочки в «Настройки…» → «Провайдеры лимитов»; новый провайдер = запись в `UsageLimits.providers`. Берутся недокументированные эндпоинты (`api.anthropic.com/api/oauth/usage`, `chatgpt.com/backend-api/wham/usage`) с токенами из логинов CLI (Keychain `Claude Code-credentials`, `~/.codex/auth.json`). Токены не обновляем сами — «токен протух» лечится запуском `claude` / `codex`.
-- Ноут без бейджа-солнца — засыпает как обычно. Ноут с солнцем (вверху справа) — НЕ засыпает (в рюкзаке греется, батарея садится).
-- Точка внизу справа — статус агентов (Claude Code, Codex), галочка «Статус агентов в иконке» в настройках:
-  - нет точки — ни один агент не работает;
-  - серая — хоть один работает (считая субагентов и фоновую работу, как у режима выключения);
-  - жёлтая — хоть один ждёт тебя: открыт диалог разрешения (PermissionRequest) или MCP-запрос (Elicitation, только Claude Code). Жёлтая важнее серой.
-  - У Codex хуками не видны его вопросы пользователю и подтверждение плана — там точка остаётся серой. Вопросы Claude Code (`AskUserQuestion`) и выход из плана (`ExitPlanMode`) жёлтые, только если приходят как PermissionRequest — по докам похоже, живьём не проверено.
-  - Пункт включает только точку: ставит хуки (тот же `AgentSetup`, прав root не просит), режим выключения не трогает. Хуки нужны, пока включён он или режим выключения; снятие обоих хуки не удаляет — они просто пишут маркеры, которые никто не читает; убрать их — «Удалить хуки» в настройках. По умолчанию пункт включён, если хуки уже стоят.
-  - Жёлтая появляется и гаснет сразу: приложение следит за папками маркеров (`DispatchSource`), плюс общий тик раз в 10 с.
-  - Иконка не template (жёлтая должна остаться жёлтой): чёрное/белое берётся из вида строки меню и перерисовывается при его смене.
-- Второй режим, «Не засыпать от бездействия» — как `caffeinate -i`: IOPM-ассерт `PreventUserIdleSystemSleep`, без sudo; экран гаснет по своему таймеру, система не спит. Бейдж — чашка вверху слева; у режима «выключить после агентов» — значок питания в центре экрана ноутбука. Не сохраняется между запусками, снимается при выходе.
-- Пункт «Выключить Mac, когда агенты закончат работу» — разовый, после перезапуска Agent Panel всегда снят. Срабатывает только после перехода «работают → закончили», увиденного при включённой галочке. По шагам (автомат `AgentShutdown` в коде, длительности — рядом с ним):
-  1. Ждём, пока какой-нибудь агент начнёт работу.
-  2. Агенты работают — Agent Panel держит `disablesleep 1` (с закрытой крышкой не уснёт раньше времени).
-  3. Все затихли → 60 с тихой паузы без окна (в меню «агенты затихли…»). Сон всё ещё держится.
-  4. Пауза прошла, никто не начал → окно с отсчётом 60 с и «Отмена».
-  5. Мягкое выключение (`loginwindow` «aevtshut», приложение может отказать) → через минуту, если Mac ещё жив, `sudo shutdown -h now` (несохранённое пропадёт). Всё это время сон держится, `sleepnow` не зовётся.
-  - Новый ход агента на шагах 3–4 возвращает на шаг 2. Снять галочку или «Отмена» — режим выключен, сон отпущен (крышка закрыта — Mac засыпает).
-  - Агент занят, пока идёт его ход ИЛИ жив хоть один его субагент (Claude Code и Codex шлют SubagentStart/SubagentStop). Если основной агент Claude Code закончил ход, а в фоне что-то осталось (Stop приходит с непустым `background_tasks`: фоновые субагенты, фоновые команды, мониторы), ход считается продолжающимся. Фоновый субагент, вернувшийся с отчётом, будит основного агента новым ходом (UserPromptSubmit).
-  - Агент, который ждёт тебя (жёлтая точка), тоже считается занятым: выключение не начнётся, пока висит диалог (до 2 ч, см. ниже).
-  - Всё настраивается само при включении галочки (идемпотентно, `AgentSetup` в коде): права root — окно пароля; хук `agent-hook.sh` из бандла → `~/.local/bin/agent-panel-agent-hook`; записи в `~/.claude/settings.json` и `~/.codex/hooks.json`, перед правкой — `*.agent-panel-backup`. События:
-    - оба агента: `busy` на UserPromptSubmit; `idle` на Stop/Interrupt/SessionEnd; `subagent-start`/`subagent-stop` на SubagentStart/SubagentStop; `wait` на PermissionRequest;
-    - Claude Code ещё: `idle` на StopFailure; `wait` на Elicitation; `resume` на PostToolUse/PostToolUseFailure (matcher `*`, как и у PermissionRequest) и ElicitationResult;
-    - Codex ещё: `resume` на PreToolUse/PostToolUse.
-  - Все записи фоновые (`"async": true`): агент не ждёт хук. Claude Code игнорирует async на Interrupt, Codex — на SessionEnd: там хук всё равно синхронный, он быстрый. Фоновые хуки могут закончиться не в том порядке, в каком пришли события (поздний быстрый `resume` раньше раннего медленного `wait`) — хук упорядочивает себя сам по времени своего старта, см. «ПОРЯДОК» в `agent-hook.sh`.
-  - Добавляет только недостающие свои записи и ставит `"async": true` своим старым (на месте, без сдвига групп — trust-ключи Codex чужих хуков не съезжают); записи времён LidAwake (`lidawake-agent-hook`) переписывает на новый путь на том же месте, старый хук и `~/.local/state/lidawake` удаляет. При каждом запуске приложения, если хук уже стоит, делает то же самое — так новая версия приносит новые события и новый скрипт хука.
-  - Доверие Codex к своим (только своим) хукам Agent Panel пишет сам: `[hooks.state."<realpath hooks.json>:<event>:<group>:<handler>"] trusted_hash` в `~/.codex/config.toml`. Хеш = sha256 компактного JSON с сортированными ключами `{"event_name":…,"hooks":[{"async":…,"command":…,"timeout":600 (session_end, interrupt: 1),"type":"command"}]}` — codex-rs `hook_hash`, проверено на 0.160 против хешей самого Codex для user_prompt_submit/stop/session_end с `async:false`; с `async:true` и для остальных событий — по тому же алгоритму, не сверено. Не совпадёт — Codex просто спросит «Trust all».
-  - Маркеры — `~/.local/state/agent-panel/busy/<session_id>` (ход) и `<session_id>.<agent_id>` (субагент); `waiting/` — те же имена, «ждёт тебя»; `gone/` — служебные отметки «снято в» для порядка фоновых хуков (приложение чистит старше часа). Контракт — комментарий в начале `agent-hook.sh`. Хук на zsh (`$EPOCHREALTIME`), JSON парсит через `plutil`, jq не нужен.
-  - Маркер не считается, если процесс агента умер или ни маркер, ни транскрипт не менялись 30 мин (у субагента Claude — его собственный транскрипт `<сессия>/subagents/agent-<id>.jsonl`); маркер «ждёт» — 2 ч.
-  - Не видны: десктоп-чат; `/loop` и другие крон-задачи сессии между тиками; фоновая команда/монитор Claude дольше 30 мин без записей в транскрипт сессии (маркер протухнет); у Codex — фоновые задачи после конца хода (в его Stop нет `background_tasks`). Фоновый сервер или вечный монитор держит сессию занятой до 30 мин после конца хода — выключение просто отложится.
-- Ошибки фоновых действий (нет прав, `pmset`/`shutdown` упал) — строкой в меню, без модальных окон; «Нет прав root — нажми» открывает окно «Разрешить…».
+![Agent Panel menu](docs/screenshot.png)
 
-## Установка
+## Features
+
+- **Keep awake with lid closed** — `pmset disablesleep`, so agents keep working in your backpack.
+- **Keep awake when idle** — like `caffeinate -i`: the display sleeps, the Mac doesn't.
+- **Agent status in the icon** — a gray dot while an agent is working, yellow when one is waiting for you (a permission dialog or a question). Works with Claude Code (terminal and the Code tab of Claude Desktop) and Codex.
+- **Usage limits** — Claude and ChatGPT/Codex limits right in the menu, with time to reset.
+- **Shut down when agents finish** — waits for all agents, subagents included, then a 1-minute quiet period and a 60-second countdown you can cancel.
+- **Settings window** — pick limit providers, launch at login, remove the agent hooks in one click.
+- **Russian and English** — Russian by default, switch to English in Settings.
+
+## Install
+
+Build from source (no releases yet). Requires macOS 13 or later and the Xcode Command Line Tools (`xcode-select --install`).
 
 ```sh
-./build.sh install    # собрать, положить в ~/Applications/AgentPanel.app (старый LidAwake.app убрать), запустить
+git clone https://github.com/SoriUR/agent-panel.git && cd agent-panel && ./build.sh install
 ```
 
-Права root (`pmset disablesleep`, `shutdown -h now`) Agent Panel просит сам: при первом включении режима, которому они нужны, — окно «Разрешить…» → стандартный пароль macOS → правило `/etc/sudoers.d/agent-panel` под текущего пользователя (текст — `Root.rule`, строится из `RootCommand.all`, проверяется `visudo -cf` до установки). Добавил команду в `RootCommand` — правило сменится само, первое же действие без прав попросит переустановить. Оставшийся от LidAwake `/etc/sudoers.d/lidawake` считается «прав нет»: тот же запрос пароля ставит новое правило и удаляет старое.
+This installs `~/Applications/AgentPanel.app` and launches it. The administrator password is asked once, the first time a feature needs root (sleep with the lid closed, shutdown).
 
-## Проверка
+## How it works
 
-```sh
-pmset -g | grep SleepDisabled   # 1 = не засыпает, 0 = засыпает
-pmset -g assertions | grep "Agent Panel"   # есть строка = «не засыпать от бездействия» включён
-ls ~/.local/state/agent-panel/busy       # маркеры: <сессия> — идёт ход, <сессия>.<agent_id> — работает субагент
-ls ~/.local/state/agent-panel/waiting    # кто ждёт тебя (жёлтая точка)
-```
+- Agent hooks go into `~/.claude/settings.json` and `~/.codex/hooks.json`. All of them are async, so agents never wait for the app; existing hooks are kept and the file is backed up first.
+- The hooks write small marker files to `~/.local/state/agent-panel`; the app watches that folder to draw the dot and decide when to shut down.
+- Root rights come from one sudoers file, `/etc/sudoers.d/agent-panel`, that allows only the exact `pmset` and `shutdown` commands the app runs.
+- Usage limits come from the same endpoints the Claude Code and Codex CLIs use, with their local logins. The app never refreshes tokens.
 
-## Удаление
+## Limitations
 
-Сначала «Настройки…» → «Удалить хуки» (иначе записи в настройках агентов останутся), потом:
+- Claude Desktop Cowork runs remotely: no status dot, and shutdown doesn't wait for it.
+- Codex doesn't report its questions and plan approvals through hooks, so there is no yellow dot for them.
+- Parallel tool calls may clear the yellow dot early.
 
-```sh
-pkill -x AgentPanel; rm -rf ~/Applications/AgentPanel.app; sudo rm /etc/sudoers.d/agent-panel; sudo pmset -a disablesleep 0
-```
+## Uninstall
+
+1. Settings → **Remove hooks**.
+2. Quit Agent Panel and delete `~/Applications/AgentPanel.app`.
+3. `sudo rm /etc/sudoers.d/agent-panel`
+
+## Development
+
+- `./build.sh` builds `build/AgentPanel.app`; `./build.sh install` also replaces the installed copy and relaunches it.
+- The whole app is `main.swift`; the hook is `agent-hook.sh`, its marker contract is the comment at its top.
+- All interface strings live in one table (`enum L` in `main.swift`), Russian and English side by side.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

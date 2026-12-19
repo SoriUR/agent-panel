@@ -1,39 +1,39 @@
 #!/bin/zsh -f
-# Хук Claude Code / Codex для Agent Panel: «агент работает» и «агент ждёт пользователя». Ставит сам Agent Panel
-# (AgentSetup в main.swift) из своего бандла в ~/.local/bin/agent-panel-agent-hook и прописывает в настройки агентов.
-# Аргумент — что случилось:
-#   busy           — UserPromptSubmit: ход начался. Claude Code шлёт его и когда фоновый субагент вернулся с отчётом.
-#   idle           — Stop / StopFailure / Interrupt / SessionEnd: ход кончился. Stop у Claude Code несёт
-#                    background_tasks: если там что-то есть, сессия ждёт фоновую работу — маркер хода остаётся.
-#   subagent-start — SubagentStart: субагент запущен или продолжен.
-#   subagent-stop  — SubagentStop: субагент закончил.
-#   wait           — PermissionRequest (оба агента), Elicitation (Claude Code): открыт диалог, агент ждёт пользователя.
+# Claude Code / Codex hook for Agent Panel: "agent is working" and "agent is waiting for the user". Agent Panel itself
+# (AgentSetup in main.swift) installs it from its bundle to ~/.local/bin/agent-panel-agent-hook and wires it into the agents' settings.
+# The argument says what happened:
+#   busy           — UserPromptSubmit: a turn started. Claude Code also sends it when a background subagent returns its report.
+#   idle           — Stop / StopFailure / Interrupt / SessionEnd: the turn ended. Claude Code's Stop carries
+#                    background_tasks: if it lists anything, the session waits for background work — the turn marker stays.
+#   subagent-start — SubagentStart: a subagent started or resumed.
+#   subagent-stop  — SubagentStop: a subagent finished.
+#   wait           — PermissionRequest (both agents), Elicitation (Claude Code): a dialog is open, the agent waits for the user.
 #   resume         — PostToolUse / PostToolUseFailure / ElicitationResult (Claude Code), PreToolUse / PostToolUse (Codex):
-#                    агент пошёл дальше, значит диалог закрыт. Ещё «ждёт» снимают busy, idle, subagent-stop.
-# Молчит в stdout: вывод UserPromptSubmit попадает в контекст модели.
+#                    the agent moved on, so the dialog is closed. busy, idle and subagent-stop also clear "waiting".
+# Silent on stdout: UserPromptSubmit output goes into the model's context.
 #
-# ПОРЯДОК. Все записи хука фоновые (async): агент запускает хуки по порядку событий, но быстрый поздний хук может
-# закончить раньше медленного раннего (busy/wait ищут процесс агента через ps). Поэтому каждый хук первым делом
-# берёт время своего старта ($EPOCHREALTIME, без процессов), и:
-#   - маркер хранит время записавшего хука (at=); снимающий хук не трогает маркер новее себя;
-#   - снимающий хук оставляет «снято в» — gone/<каталог>.<имя>; пишущий хук не пишет, если снятие новее его.
-# Остаётся окно в доли миллисекунды между стартом процесса и чтением часов.
+# ORDERING. Every hook entry is async: the agent starts hooks in event order, but a fast late hook may finish
+# before a slow early one (busy/wait look up the agent process with ps). So every hook first takes its start
+# time ($EPOCHREALTIME, no processes), and:
+#   - a marker stores the start time of the hook that wrote it (at=); a clearing hook leaves a newer marker alone;
+#   - a clearing hook leaves a "cleared at" note — gone/<folder>.<name>; a writing hook doesn't write if the clearing is newer.
+# What remains is a sub-millisecond window between process start and reading the clock.
 #
-# КОНТРАКТ МАРКЕРОВ — их читает AgentActivity в main.swift, менять оба места вместе.
-#   каталоги ~/.local/state/agent-panel/busy/     — работает
-#            ~/.local/state/agent-panel/waiting/  — ждёт пользователя
-#            ~/.local/state/agent-panel/gone/     — служебные «снято в»; Agent Panel чистит старые
-#   файл     <session_id>             — основной агент
-#            <session_id>.<agent_id>  — субагент этой сессии (у Codex в событиях инструментов agent_id нет:
-#                                       «ждёт» субагента Codex пишется на сессию)
-#   строки   pid=<pid процесса claude|codex>
+# MARKER CONTRACT — read by AgentActivity in main.swift; change both places together.
+#   folders  ~/.local/state/agent-panel/busy/     — working
+#            ~/.local/state/agent-panel/waiting/  — waiting for the user
+#            ~/.local/state/agent-panel/gone/     — internal "cleared at" notes; Agent Panel sweeps old ones
+#   file     <session_id>             — the main agent
+#            <session_id>.<agent_id>  — a subagent of that session (Codex tool events carry no agent_id:
+#                                       a Codex subagent's "waiting" is written for the session)
+#   lines    pid=<pid of the claude|codex process>
 #            agent=claude|codex
-#            transcript=<файл, чья свежесть — признак жизни>
-#            at=<время старта записавшего хука>
-#   Сессия занята, пока есть хоть один её файл в любом из двух каталогов. Файл не в счёт, если pid мёртв (Agent Panel
-#   его удалит) или ни он, ни transcript не менялись: busy — 30 мин (Ctrl+C, упавший субагент не шлют «стоп»),
-#   waiting — 2 ч (диалог может висеть, пока человек не у Mac).
-#   Agent Panel следит за busy/ и waiting/ (появился/исчез файл) и перерисовывает иконку сразу, без тика.
+#            transcript=<file whose freshness is the sign of life>
+#            at=<start time of the hook that wrote it>
+#   A session is busy while any of its files exists in either folder. A file doesn't count if its pid is dead (Agent Panel
+#   deletes it) or neither it nor the transcript changed for: busy — 30 min (Ctrl+C or a crashed subagent send no "stop"),
+#   waiting — 2 h (a dialog may sit while nobody is at the Mac).
+#   Agent Panel watches busy/ and waiting/ (file added/removed) and redraws the icon right away, without waiting for a tick.
 
 zmodload zsh/datetime
 now=$EPOCHREALTIME
@@ -44,14 +44,14 @@ DIR="$STATE/busy"
 WDIR="$STATE/waiting"
 GONE="$STATE/gone"
 IFS= read -r -d '' input
-# plutil, не jq: он есть в любой macOS. Для массива `raw` печатает число элементов.
+# plutil, not jq: it ships with every macOS. For an array, `raw` prints the element count.
 field() { plutil -extract "$1" raw -o - - <<<"$input" 2>/dev/null }
 sid=${"$(field session_id)"//[^A-Za-z0-9_-]/}
 [[ -z $sid ]] && exit 0
 aid=${"$(field agent_id)"//[^A-Za-z0-9_-]/}
 key="$sid${aid:+.$aid}"
 
-# REPLY = время из файла: строка at= маркера или всё содержимое «снято в»; 0, если файла нет.
+# REPLY = the time in a file: a marker's at= line or the whole "cleared at" note; 0 if there is no file.
 stamp() {
   REPLY=0
   [[ -f $1 ]] || return 0
@@ -64,7 +64,7 @@ stamp() {
   done < $1
 }
 
-# Снять маркер, если его не записал хук новее этого; запомнить, когда сняли.
+# Remove a marker unless a newer hook wrote it; remember when it was removed.
 unmark() {
   local marker=$1 gone="$GONE/${1:h:t}.${1:t}"
   stamp $marker; (( REPLY > now )) && return 0
@@ -85,7 +85,7 @@ case $1 in
       unmark "$DIR/$sid"
     fi
     unmark "$WDIR/$sid"
-    # Прерывание и конец сессии обрывают и субагентов: их «ждёт» тоже больше не ответить.
+    # Interrupt and session end cut subagents off too: their "waiting" can no longer be answered either.
     case "$(field hook_event_name)" in
       Interrupt|SessionEnd) for f in "$WDIR/$sid".*(N); do unmark $f; done ;;
     esac
@@ -105,7 +105,7 @@ case $1 in
   *) exit 0 ;;
 esac
 
-# Ближайший предок claude/codex — его жизнь и есть жизнь сессии.
+# The nearest claude/codex ancestor: its life is the session's life.
 pid=$PPID agent=""
 for _ in {1..10}; do
   [[ -z $pid ]] || (( pid <= 1 )) && break
@@ -118,12 +118,12 @@ done
 [[ -z $agent ]] && exit 0
 
 transcript=$(field transcript_path)
-# Claude Code пишет субагента рядом с сессией: <сессия>/subagents/agent-<id>.jsonl. У Codex — транскрипт сессии.
+# Claude Code writes a subagent next to its session: <session>/subagents/agent-<id>.jsonl. Codex: the session transcript.
 if [[ -n $aid && $1 != busy && $agent == claude && -n $transcript ]]; then
   transcript="${transcript%.jsonl}/subagents/agent-${aid#agent-}.jsonl"
 fi
 
-# Снятие, случившееся позже старта этого хука, важнее его записи.
+# A clearing that happened after this hook started wins over its write.
 stamp "$GONE/${marker:h:t}.${marker:t}"; (( REPLY > now )) && exit 0
 zf_mkdir -p ${marker:h}
 print -r -- "pid=$pid
